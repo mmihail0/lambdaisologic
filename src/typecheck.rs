@@ -1089,3 +1089,63 @@ pub fn check_program(
     }
     Ok((ctx, out))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::{parse_expr, parse_program};
+
+    #[test]
+    fn transparent_let_and_universe_hierarchy() {
+        let src = "
+            def add : Nat -> Nat -> Nat = \\m n. natElim (\\k. Nat) n (\\k rec. succ rec) m
+            theorem let_conv : Eq Nat 4 4 = let two = 2 in (refl : Eq Nat (add two two) 4)
+            theorem type_level : Type 1 = Type
+        ";
+        let decls = parse_program(src).unwrap();
+        let (_, checked) = check_program(&decls).unwrap();
+        assert_eq!(checked.len(), 3);
+    }
+
+    #[test]
+    fn dependent_pairs_case_and_induction() {
+        let src = "
+            def add : Nat -> Nat -> Nat = \\m n. natElim (\\k. Nat) n (\\k rec. succ rec) m
+            def cong : (A B : Type) -> (f : A -> B) -> (x y : A) -> Eq A x y -> Eq B (f x) (f y) =
+              \\A B f x y p. J A (\\a b q. Eq B (f a) (f b)) (\\a. refl) x y p
+            theorem add_zero_right : forall (n : Nat), Eq Nat (add n 0) n =
+              \\n. natElim (\\k. Eq Nat (add k 0) k) refl (\\k ih. cong Nat Nat (\\x. succ x) (add k 0) k ih) n
+            theorem dep_pair : (n : Nat) * Eq Nat (add n 0) n = (2, refl)
+            def tag : Either Top Bot -> Nat = \\s.
+              case s as z return Nat of inl u => 1 | inr v => absurd v
+        ";
+        let decls = parse_program(src).unwrap();
+        let (_, checked) = check_program(&decls).unwrap();
+        assert_eq!(checked.len(), 5);
+    }
+
+    #[test]
+    fn rejects_ill_typed_dependent_terms() {
+        let empty = Context::new();
+        assert!(matches!(
+            infer(&empty, &parse_expr("unknown").unwrap()).unwrap_err(),
+            TypeError::UnboundVariable { .. }
+        ));
+        assert!(matches!(
+            infer(&empty, &parse_expr("(Type 1 : Type)").unwrap()).unwrap_err(),
+            TypeError::TypeMismatch { .. }
+        ));
+        assert!(matches!(
+            infer(&empty, &parse_expr("(refl : Eq Nat 2 3)").unwrap()).unwrap_err(),
+            TypeError::ConversionFailure { .. }
+        ));
+        assert!(matches!(
+            infer(&empty, &parse_expr("0 1").unwrap()).unwrap_err(),
+            TypeError::ExpectedPi { .. }
+        ));
+        assert!(matches!(
+            infer(&empty, &parse_expr("fst 0").unwrap()).unwrap_err(),
+            TypeError::ExpectedSigma { .. }
+        ));
+    }
+}

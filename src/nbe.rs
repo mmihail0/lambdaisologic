@@ -678,3 +678,136 @@ pub fn conv(depth: usize, a: &Rc<Value>, b: &Rc<Value>) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::core_to_surface;
+
+    #[test]
+    fn eval_and_quote_de_bruijn_roundtrip() {
+        let k = CoreTerm::Lam {
+            name: "x".to_string(),
+            body: Box::new(CoreTerm::Lam {
+                name: "y".to_string(),
+                body: Box::new(CoreTerm::Var(Ix(1))),
+            }),
+        };
+        let v = eval(&Env::new(), &k);
+        assert_eq!(quote(0, &v), k);
+        assert_eq!(core_to_surface(&quote(0, &v), &[]).to_string(), "\\x. \\y. x");
+
+        let shadowed = CoreTerm::Lam {
+            name: "x".to_string(),
+            body: Box::new(CoreTerm::Lam {
+                name: "x".to_string(),
+                body: Box::new(CoreTerm::Var(Ix(1))),
+            }),
+        };
+        let sv = eval(&Env::new(), &shadowed);
+        assert_eq!(
+            core_to_surface(&quote(0, &sv), &[]).to_string(),
+            "\\x. \\x1. x"
+        );
+    }
+
+    #[test]
+    fn eta_equality_and_typed_quotation() {
+        let f_var = Value::var(Lvl(0));
+        let eta_f = Rc::new(Value::Lam {
+            name: "x".to_string(),
+            body: Closure {
+                env: Env::new().extend(f_var.clone()),
+                body: CoreTerm::App(Box::new(CoreTerm::Var(Ix(1))), Box::new(CoreTerm::Var(Ix(0)))),
+            },
+        });
+        assert!(conv(1, &f_var, &eta_f));
+        assert!(conv(1, &eta_f, &f_var));
+
+        let p_var = Value::var(Lvl(0));
+        let eta_p = Rc::new(Value::Pair(do_fst(p_var.clone()), do_snd(p_var.clone())));
+        assert!(conv(1, &p_var, &eta_p));
+
+        let pi_ty = Rc::new(Value::Pi {
+            name: "x".to_string(),
+            domain: Rc::new(Value::Nat),
+            codomain: Closure {
+                env: Env::new(),
+                body: CoreTerm::Nat,
+            },
+        });
+        let quoted_eta = quote_typed(1, &pi_ty, &f_var);
+        assert_eq!(
+            core_to_surface(&quoted_eta, &["f".to_string()]).to_string(),
+            "\\x. f x"
+        );
+
+        let quoted_unit = quote_typed(0, &Rc::new(Value::UnitTy), &Value::var(Lvl(0)));
+        assert_eq!(quoted_unit, CoreTerm::Unit);
+    }
+
+    #[test]
+    fn nat_elim_and_j_reduction_and_stuck_neutrals() {
+        let add_core = CoreTerm::Lam {
+            name: "m".to_string(),
+            body: Box::new(CoreTerm::Lam {
+                name: "n".to_string(),
+                body: Box::new(CoreTerm::NatElim {
+                    motive: Box::new(CoreTerm::Lam {
+                        name: "_".to_string(),
+                        body: Box::new(CoreTerm::Nat),
+                    }),
+                    base: Box::new(CoreTerm::Var(Ix(0))),
+                    step: Box::new(CoreTerm::Lam {
+                        name: "_".to_string(),
+                        body: Box::new(CoreTerm::Lam {
+                            name: "rec".to_string(),
+                            body: Box::new(CoreTerm::Succ(Box::new(CoreTerm::Var(Ix(0))))),
+                        }),
+                    }),
+                    target: Box::new(CoreTerm::Var(Ix(1))),
+                }),
+            }),
+        };
+        let add_val = eval(&Env::new(), &add_core);
+        let two = Rc::new(Value::Succ(Rc::new(Value::Succ(Rc::new(Value::Zero)))));
+        let four_val = do_app(do_app(add_val.clone(), two.clone()), two);
+        let four_core = quote(0, &four_val);
+        assert_eq!(core_to_surface(&four_core, &[]).to_string(), "4");
+
+        let stuck_add = do_app(do_app(add_val, Value::var(Lvl(0))), Rc::new(Value::Zero));
+        assert!(matches!(stuck_add.as_ref(), Value::Neutral(Neutral::NatElim { .. })));
+
+        let j_refl = do_j(
+            Rc::new(Value::Nat),
+            Rc::new(Value::Lam {
+                name: "x".to_string(),
+                body: Closure {
+                    env: Env::new(),
+                    body: CoreTerm::Universe(0),
+                },
+            }),
+            Rc::new(Value::Lam {
+                name: "x".to_string(),
+                body: Closure {
+                    env: Env::new(),
+                    body: CoreTerm::Succ(Box::new(CoreTerm::Var(Ix(0)))),
+                },
+            }),
+            Rc::new(Value::Zero),
+            Rc::new(Value::Zero),
+            Rc::new(Value::Refl),
+        );
+        assert!(matches!(j_refl.as_ref(), Value::Succ(inner) if matches!(inner.as_ref(), Value::Zero)));
+
+        let j_stuck = do_j(
+            Rc::new(Value::Nat),
+            Value::var(Lvl(0)),
+            Value::var(Lvl(1)),
+            Rc::new(Value::Zero),
+            Rc::new(Value::Zero),
+            Value::var(Lvl(2)),
+        );
+        assert!(matches!(j_stuck.as_ref(), Value::Neutral(Neutral::J { .. })));
+    }
+}
