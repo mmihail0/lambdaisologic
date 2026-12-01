@@ -33,10 +33,23 @@ enum PropType {
     Bot,
 }
 
+impl PropType {
+    fn to_surface(&self) -> SurfaceExpr {
+        match self {
+            PropType::Atom(name) => SurfaceExpr::var(name),
+            PropType::Arrow(a, b) => SurfaceExpr::arrow(a.to_surface(), b.to_surface()),
+            PropType::Prod(a, b) => SurfaceExpr::prod(a.to_surface(), b.to_surface()),
+            PropType::Sum(a, b) => SurfaceExpr::either(a.to_surface(), b.to_surface()),
+            PropType::Top => SurfaceExpr::UnitTy,
+            PropType::Bot => SurfaceExpr::Void,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PropTerm {
     Var(String),
-    Lam(String, Box<PropTerm>),
+    Lam(String, Option<PropType>, Box<PropTerm>),
     App(Box<PropTerm>, Box<PropTerm>),
     Pair(Box<PropTerm>, Box<PropTerm>),
     Fst(Box<PropTerm>),
@@ -58,7 +71,11 @@ impl PropTerm {
     fn to_surface(&self) -> SurfaceExpr {
         match self {
             PropTerm::Var(name) => SurfaceExpr::var(name),
-            PropTerm::Lam(param, body) => SurfaceExpr::lam(param, None, body.to_surface()),
+            PropTerm::Lam(param, param_ty, body) => SurfaceExpr::lam(
+                param,
+                param_ty.as_ref().map(PropType::to_surface),
+                body.to_surface(),
+            ),
             PropTerm::App(f, a) => SurfaceExpr::app(f.to_surface(), a.to_surface()),
             PropTerm::Pair(l, r) => SurfaceExpr::pair(l.to_surface(), r.to_surface()),
             PropTerm::Fst(e) => SurfaceExpr::fst(e.to_surface()),
@@ -248,8 +265,10 @@ fn reduce_left_invertible(
                             );
                             let curried = PropTerm::Lam(
                                 xc,
+                                Some((*c).clone()),
                                 Box::new(PropTerm::Lam(
                                     xd,
+                                    Some((*d).clone()),
                                     Box::new(PropTerm::App(
                                         Box::new(hyp.term),
                                         Box::new(pair_term),
@@ -273,6 +292,7 @@ fn reduce_left_invertible(
                             let xd = fresh_name(counter, "x");
                             let left_fn = PropTerm::Lam(
                                 xc.clone(),
+                                Some((*c).clone()),
                                 Box::new(PropTerm::App(
                                     Box::new(hyp.term.clone()),
                                     Box::new(PropTerm::Inl(Box::new(PropTerm::Var(xc)))),
@@ -280,6 +300,7 @@ fn reduce_left_invertible(
                             );
                             let right_fn = PropTerm::Lam(
                                 xd.clone(),
+                                Some((*d).clone()),
                                 Box::new(PropTerm::App(
                                     Box::new(hyp.term),
                                     Box::new(PropTerm::Inr(Box::new(PropTerm::Var(xd)))),
@@ -346,7 +367,7 @@ fn search_sequent(
                 ty: (**a).clone(),
             });
             let body = search_sequent(hyps, b, depth - 1, counter)?;
-            return Some(PropTerm::Lam(x, Box::new(body)));
+            return Some(PropTerm::Lam(x, Some((**a).clone()), Box::new(body)));
         }
         PropType::Prod(a, b) => {
             let left = search_sequent(hyps.clone(), a, depth - 1, counter)?;
@@ -414,16 +435,21 @@ fn search_sequent(
                 let xu = fresh_name(counter, "x");
                 let helper = PropTerm::Lam(
                     xd.clone(),
+                    Some(d_ty.clone()),
                     Box::new(PropTerm::App(
                         Box::new(f.clone()),
-                        Box::new(PropTerm::Lam(xu, Box::new(PropTerm::Var(xd)))),
+                        Box::new(PropTerm::Lam(
+                            xu,
+                            Some(c_ty.clone()),
+                            Box::new(PropTerm::Var(xd)),
+                        )),
                     )),
                 );
 
                 let mut sub_hyps = rest.clone();
                 sub_hyps.push(Hyp {
                     term: PropTerm::Var(xc.clone()),
-                    ty: c_ty,
+                    ty: c_ty.clone(),
                 });
                 sub_hyps.push(Hyp {
                     term: helper,
@@ -431,7 +457,7 @@ fn search_sequent(
                 });
 
                 if let Some(body_d) = search_sequent(sub_hyps, &d_ty, depth - 1, counter) {
-                    let arg_cd = PropTerm::Lam(xc, Box::new(body_d));
+                    let arg_cd = PropTerm::Lam(xc, Some(c_ty), Box::new(body_d));
                     let mut cont_hyps = rest;
                     cont_hyps.push(Hyp {
                         term: PropTerm::App(Box::new(f), Box::new(arg_cd)),
@@ -473,4 +499,70 @@ pub fn prove(goal: &SurfaceExpr, max_depth: usize) -> Result<Option<SurfaceExpr>
     let val = eval(&ctx.env, &checked_core);
     let norm_core = quote_typed(ctx.depth, &goal_val, &val);
     Ok(Some(core_to_surface(&norm_core, &ctx.names)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_expr;
+
+    fn assert_provable(prop: &str) -> SurfaceExpr {
+        let expr = parse_expr(prop).unwrap();
+        prove(&expr, DEFAULT_SEARCH_DEPTH)
+            .unwrap_or_else(|e| panic!("unexpected search error for '{}': {}", prop, e))
+            .unwrap_or_else(|| panic!("expected '{}' to be provable", prop))
+    }
+
+    fn assert_unprovable(prop: &str) {
+        let expr = parse_expr(prop).unwrap();
+        let res = prove(&expr, DEFAULT_SEARCH_DEPTH)
+            .unwrap_or_else(|e| panic!("unexpected search error for '{}': {}", prop, e));
+        assert!(res.is_none(), "expected '{}' to be unprovable", prop);
+    }
+
+    #[test]
+    fn proves_propositional_fragment() {
+        for prop in [
+            "A -> A",
+            "A -> B -> A",
+            "(A -> B -> C) -> (A -> B) -> A -> C",
+            "A -> (A -> B) -> B",
+            "(A * B -> C) -> A -> B -> C",
+            "(A -> B -> C) -> A * B -> C",
+            "A * (B + C) -> (A * B) + (A * C)",
+            "~(A + B) -> ~A * ~B",
+            "~A * ~B -> ~(A + B)",
+            "~A + ~B -> ~(A * B)",
+            "~~(A + ~A)",
+        ] {
+            assert_provable(prop);
+        }
+    }
+
+    #[test]
+    fn rejects_classical_and_dependent_goals() {
+        assert_unprovable("A + ~A");
+        assert_unprovable("~~A -> A");
+        assert_unprovable("((A -> B) -> A) -> A");
+
+        let dep1 = parse_expr("(n : Nat) -> Eq Nat n n").unwrap();
+        assert!(matches!(
+            prove(&dep1, DEFAULT_SEARCH_DEPTH),
+            Err(SearchError::NonPropositional(_))
+        ));
+
+        let dep2 = parse_expr("(A : Type) -> A -> A").unwrap();
+        assert!(matches!(
+            prove(&dep2, DEFAULT_SEARCH_DEPTH),
+            Err(SearchError::NonPropositional(_))
+        ));
+    }
+
+    #[test]
+    fn respects_depth_bound() {
+        let expr = parse_expr("A -> B -> A").unwrap();
+        assert_eq!(prove(&expr, 0).unwrap(), None);
+        assert_eq!(prove(&expr, 1).unwrap(), None);
+        assert!(prove(&expr, 2).unwrap().is_some());
+    }
 }
