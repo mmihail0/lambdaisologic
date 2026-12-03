@@ -9,7 +9,7 @@ use curry_howard::search::{prove, DEFAULT_SEARCH_DEPTH};
 use curry_howard::syntax::core_to_surface;
 use curry_howard::tactics::ProofSession;
 use curry_howard::tui::run_tui;
-use curry_howard::typecheck::{check_program, check_program_with_holes, infer, Context};
+use curry_howard::typecheck::{check_program_with_holes, infer, Context};
 
 fn usage() -> String {
     format!(
@@ -317,7 +317,7 @@ fn run_tui_cmd(target: TuiTarget) -> i32 {
                         return 1;
                     }
                 };
-                match check_program(&decls) {
+                match check_program_with_holes(&decls) {
                     Ok((c, _)) => c,
                     Err((name, span, err)) => {
                         eprintln!(

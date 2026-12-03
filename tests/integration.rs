@@ -5,10 +5,21 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use curry_howard::nbe::{conv, do_fst, do_snd, eval, quote, Closure, Env, Lvl, Value};
-use curry_howard::parser::{parse_expr, parse_program};
+use curry_howard::parser::{parse_expr, parse_goal_spec, parse_program};
 use curry_howard::search::{prove, SearchError, DEFAULT_SEARCH_DEPTH};
-use curry_howard::syntax::{core_to_surface, CoreTerm, Ix, SurfaceDecl};
-use curry_howard::typecheck::{check, check_program, infer, Context, TypeError};
+use curry_howard::syntax::{
+    core_has_holes, core_to_surface, instantiate_hole, surface_has_holes, CoreTerm, HoleId, Ix,
+    SurfaceDecl,
+};
+use curry_howard::tactics::ProofSession;
+use curry_howard::tui::{draw_ui, StatusMessage, TuiApp};
+use curry_howard::typecheck::{
+    check, check_program, check_program_with_holes, check_with_holes, infer, Context,
+    HoleCollector, TypeError,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
 
 fn unique_temp_path(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -274,5 +285,240 @@ fn cli_check_eval_and_prove_workflows() {
 
     let help = Command::new(bin).arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("eval [-f <file.ch>]"));
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(help_stdout.contains("eval [-f <file.ch>]"));
+    assert!(help_stdout.contains("tui <file.ch> [theorem]"));
+}
+
+#[test]
+fn typed_holes_nbe_and_instantiation() {
+    let anon = parse_expr("\\x. ?").unwrap();
+    let named = parse_expr("\\x. ?step_case").unwrap();
+    assert!(surface_has_holes(&anon));
+    assert!(surface_has_holes(&named));
+    assert_eq!(anon.to_string(), "\\x. ?");
+    assert_eq!(named.to_string(), "\\x. ?step_case");
+
+    let mut ctx = Context::new();
+    ctx = ctx.bind("A", Rc::new(Value::Universe(0)));
+    let a_arrow_a = eval(&ctx.env, &infer(&ctx, &parse_expr("A -> A").unwrap()).unwrap().0);
+    assert!(matches!(
+        check(&ctx, &anon, &a_arrow_a).unwrap_err(),
+        TypeError::UnsolvedHole { .. }
+    ));
+
+    let mut collector = HoleCollector::new(ctx.depth, 0);
+    let core_with_hole = check_with_holes(&ctx, &named, &a_arrow_a, &mut collector).unwrap();
+    assert!(core_has_holes(&core_with_hole));
+    assert_eq!(collector.goals.len(), 1);
+    assert_eq!(collector.goals[0].name, "step_case");
+    assert_eq!(collector.goals[0].target_surface.to_string(), "A");
+
+    let partial_app = eval(
+        &ctx.env,
+        &CoreTerm::App(Box::new(core_with_hole.clone()), Box::new(CoreTerm::Var(Ix(0)))),
+    );
+    let quoted_partial = quote(ctx.depth, &partial_app);
+    assert!(core_has_holes(&quoted_partial));
+
+    let instantiated = instantiate_hole(&core_with_hole, HoleId(0), &CoreTerm::Var(Ix(0)));
+    assert!(!core_has_holes(&instantiated));
+    let roundtrip = parse_expr(&core_to_surface(&instantiated, &ctx.names).to_string()).unwrap();
+    check(&ctx, &roundtrip, &a_arrow_a).unwrap();
+}
+
+#[test]
+fn interactive_examples_solve_all_skeletons_and_save_to_disk() {
+    let orig_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("interactive.ch");
+    let orig_src = fs::read_to_string(&orig_path).unwrap();
+    let decls = parse_program(&orig_src).unwrap();
+    let (_, checked) = check_program_with_holes(&decls).unwrap();
+    assert_eq!(
+        checked.iter().filter(|c| c.goals.is_empty() && c.norm_surface.is_some()).count(),
+        5
+    );
+    assert_eq!(checked.iter().filter(|c| !c.goals.is_empty()).count(), 6);
+
+    let tmp_path = unique_temp_path("interactive_save");
+    fs::write(&tmp_path, &orig_src).unwrap();
+
+    let scripts: [(&str, &[&str]); 6] = [
+        ("try_eq_symm", &["intro A x y p", "rewrite p", "refl"]),
+        (
+            "try_pair_swap",
+            &["intros A B p", "destruct p as a b", "split", "assumption", "assumption"],
+        ),
+        (
+            "try_either_comm",
+            &[
+                "intros A B s",
+                "destruct s as a b",
+                "right",
+                "assumption",
+                "left",
+                "assumption",
+            ],
+        ),
+        (
+            "try_add_zero_right",
+            &["intro n", "induction n as k ih", "refl", "rewrite ih", "refl"],
+        ),
+        (
+            "try_add_succ_right",
+            &["intros n m", "induction n as k ih", "refl", "rewrite ih", "refl"],
+        ),
+        (
+            "try_add_comm",
+            &[
+                "intros n m",
+                "induction n as k ih",
+                "apply eq_symm",
+                "apply add_zero_right",
+                "rewrite ih",
+                "rewrite <- (add_succ_right m k)",
+                "refl",
+            ],
+        ),
+    ];
+
+    for (thm, cmds) in scripts {
+        let mut session = ProofSession::from_file(&tmp_path, Some(thm)).unwrap();
+        for cmd in cmds {
+            session.apply_tactic_str(cmd).unwrap();
+        }
+        assert!(session.is_complete());
+        session.verify_completed().unwrap();
+        session.save_to_file(None).unwrap();
+    }
+
+    let final_src = fs::read_to_string(&tmp_path).unwrap();
+    let _ = fs::remove_file(&tmp_path);
+    let final_decls = parse_program(&final_src).unwrap();
+    let (_, final_checked) = check_program(&final_decls).unwrap();
+    assert_eq!(final_checked.len(), 11);
+}
+
+#[test]
+fn dependent_case_and_apply_cong_tactics() {
+    let src = "
+        def add : Nat -> Nat -> Nat = \\m n. natElim (\\k. Nat) n (\\k rec. succ rec) m
+        def cong : (A B : Type) -> (f : A -> B) -> (x y : A) -> Eq A x y -> Eq B (f x) (f y) =
+          \\A B f x y p. J A (\\a b q. Eq B (f a) (f b)) (\\a. refl) x y p
+    ";
+    let (ctx, _) = check_program(&parse_program(src).unwrap()).unwrap();
+
+    let add_zero = parse_expr("forall (n : Nat), Eq Nat (add n 0) n").unwrap();
+    let mut sess = ProofSession::new(ctx.clone(), "z".to_string(), &add_zero, None, None).unwrap();
+    sess.apply_tactic_str("intro n").unwrap();
+    sess.apply_tactic_str("induction n as k ih").unwrap();
+    sess.apply_tactic_str("refl").unwrap();
+    sess.apply_tactic_str("apply (cong Nat Nat (\\x. succ x))")
+        .unwrap();
+    sess.apply_tactic_str("assumption").unwrap();
+    sess.verify_completed().unwrap();
+
+    let dep_sum_ty = parse_expr(
+        "(s : Either Top Nat) -> (case s as z return Type of inl u => Top | inr n => Nat)",
+    )
+    .unwrap();
+    let mut sess_sum =
+        ProofSession::new(ctx, "dep_sum".to_string(), &dep_sum_ty, None, None).unwrap();
+    sess_sum.apply_tactic_str("intro s").unwrap();
+    sess_sum.apply_tactic_str("cases s as u n").unwrap();
+    sess_sum.apply_tactic_str("exact ()").unwrap();
+    sess_sum.apply_tactic_str("exact (succ n)").unwrap();
+    sess_sum.verify_completed().unwrap();
+}
+
+#[test]
+fn tui_interactive_workflow_undo_redo_cycle_and_save() {
+    let (name, goal_ty) = parse_goal_spec("pair_dup : (A : Type) -> A -> A * A").unwrap();
+    let session = ProofSession::new(Context::new(), name, &goal_ty, None, None).unwrap();
+    let mut app = TuiApp::new(session);
+
+    let send_line = |app: &mut TuiApp, s: &str| {
+        for ch in s.chars() {
+            app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    };
+
+    send_line(&mut app, "intros A x");
+    send_line(&mut app, "split");
+    assert_eq!(app.session.state.goals.len(), 2);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.session.state.active_goal_idx, 1);
+
+    send_line(&mut app, "assumption");
+    assert_eq!(app.session.state.goals.len(), 1);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(app.session.state.goals.len(), 2);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert_eq!(app.session.state.goals.len(), 1);
+
+    send_line(&mut app, "assumption");
+    assert!(app.session.is_complete());
+    assert!(matches!(app.status, StatusMessage::Success(_)));
+
+    let save_path = unique_temp_path("tui_saved");
+    send_line(&mut app, &format!("save {}", save_path.display()));
+    assert!(save_path.exists());
+    let saved_src = fs::read_to_string(&save_path).unwrap();
+    let _ = fs::remove_file(&save_path);
+    check_program(&parse_program(&saved_src).unwrap()).unwrap();
+
+    let backend = TestBackend::new(110, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw_ui(f, &app)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(screen.contains("pair_dup"));
+    assert!(screen.contains("[QED]"));
+}
+
+#[test]
+fn cli_check_interactive_and_tui_arg_validation() {
+    let bin = env!("CARGO_BIN_EXE_curry-howard");
+    let inter_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("interactive.ch");
+
+    let check_inter = Command::new(bin).arg("check").arg(&inter_path).output().unwrap();
+    assert!(check_inter.status.success());
+    let stdout = String::from_utf8_lossy(&check_inter.stdout);
+    assert!(stdout.contains("[OK] eq_symm"));
+    assert!(stdout.contains("[OK] add_zero_right"));
+    assert!(stdout.contains("[OK] add_succ_right"));
+    assert!(stdout.contains("[OK] add_comm"));
+    assert!(stdout.contains("[HOLE] try_add_comm"));
+
+    let eval_inter = Command::new(bin)
+        .arg("eval")
+        .arg("-f")
+        .arg(&inter_path)
+        .arg("add 2 3")
+        .output()
+        .unwrap();
+    assert!(eval_inter.status.success());
+    assert!(String::from_utf8_lossy(&eval_inter.stdout).contains("5 : Nat"));
+
+    let bad_tui = Command::new(bin).arg("tui").output().unwrap();
+    assert!(!bad_tui.status.success());
+    assert!(String::from_utf8_lossy(&bad_tui.stderr).contains("missing"));
+
+    let bad_goal = Command::new(bin)
+        .args(["tui", "--goal", "bad spec without colon"])
+        .output()
+        .unwrap();
+    assert!(!bad_goal.status.success());
 }
