@@ -1,16 +1,19 @@
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process;
 
 use curry_howard::nbe::{eval, quote};
-use curry_howard::parser::{parse_expr, parse_program};
+use curry_howard::parser::{parse_expr, parse_goal_spec, parse_program};
 use curry_howard::search::{prove, DEFAULT_SEARCH_DEPTH};
 use curry_howard::syntax::core_to_surface;
-use curry_howard::typecheck::{check_program, infer, Context};
+use curry_howard::tactics::ProofSession;
+use curry_howard::tui::run_tui;
+use curry_howard::typecheck::{check_program, check_program_with_holes, infer, Context};
 
 fn usage() -> String {
     format!(
-        "usage:\n  curry-howard check <file.ch>\n  curry-howard eval [-f <file.ch>] <expr>\n  curry-howard prove <proposition> [--depth <n>]\n\noptions:\n  --check <file.ch>      elaborate, check, and normalize a dependent file\n  --eval <expr>          evaluate an expression to normal form\n  -f, --file <file.ch>   load context definitions for eval\n  --prove <proposition>  search for an intuitionistic proof term\n  -d, --depth <n>        maximum proof search depth (default: {})\n  -h, --help             show this help message",
+        "usage:\n  curry-howard check <file.ch>\n  curry-howard eval [-f <file.ch>] <expr>\n  curry-howard prove <proposition> [--depth <n>]\n  curry-howard tui <file.ch> [theorem]\n  curry-howard tui --goal \"<name> : <type>\" [-f <file.ch>]\n\noptions:\n  --check <file.ch>          elaborate, check, and normalize a dependent file\n  --eval <expr>              evaluate an expression to normal form\n  -f, --file <file.ch>       load context definitions for eval or tui\n  --prove <proposition>      search for an intuitionistic proof term\n  -d, --depth <n>            maximum proof search depth (default: {})\n  --tui, interactive         launch interactive tactic prover TUI\n  -g, --goal \"<n> : <ty>\"    prove a statement interactively in the TUI\n  -h, --help                 show this help message",
         DEFAULT_SEARCH_DEPTH
     )
 }
@@ -37,16 +40,28 @@ fn run_check(path: &str) -> i32 {
         return 0;
     }
 
-    match check_program(&decls) {
+    match check_program_with_holes(&decls) {
         Ok((_, checked)) => {
             for item in checked {
-                match item.norm_surface {
-                    Some(norm) => {
-                        println!("[OK] {} : {}", item.name, item.ty_surface);
-                        println!("  normalized: {}", norm);
+                if !item.goals.is_empty() {
+                    println!(
+                        "[HOLE] {} : {} ({} unsolved goal(s))",
+                        item.name,
+                        item.ty_surface,
+                        item.goals.len()
+                    );
+                    for g in &item.goals {
+                        println!("  ?{} : {}", g.name, g.target_surface);
                     }
-                    None => {
-                        println!("[AXIOM] {} : {}", item.name, item.ty_surface);
+                } else {
+                    match item.norm_surface {
+                        Some(norm) => {
+                            println!("[OK] {} : {}", item.name, item.ty_surface);
+                            println!("  normalized: {}", norm);
+                        }
+                        None => {
+                            println!("[AXIOM] {} : {}", item.name, item.ty_surface);
+                        }
                     }
                 }
             }
@@ -78,7 +93,7 @@ fn run_eval(file: Option<&str>, expr_str: &str) -> i32 {
                 return 1;
             }
         };
-        match check_program(&decls) {
+        match check_program_with_holes(&decls) {
             Ok((c, _)) => c,
             Err((name, span, err)) => {
                 eprintln!(
@@ -209,6 +224,138 @@ fn parse_prove_args(args: &[String]) -> Result<(String, usize), String> {
     Ok((proposition, depth))
 }
 
+enum TuiTarget {
+    File {
+        path: String,
+        theorem: Option<String>,
+    },
+    Goal {
+        spec: String,
+        context_file: Option<String>,
+    },
+}
+
+fn parse_tui_args(args: &[String]) -> Result<TuiTarget, String> {
+    let mut goal_spec: Option<String> = None;
+    let mut context_file: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-g" | "--goal" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("missing specification for --goal".to_string());
+                }
+                goal_spec = Some(args[i].clone());
+            }
+            flag if flag.starts_with("--goal=") => {
+                goal_spec = Some(flag["--goal=".len()..].to_string());
+            }
+            "-f" | "--file" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("missing path for --file".to_string());
+                }
+                context_file = Some(args[i].clone());
+            }
+            flag if flag.starts_with("--file=") => {
+                context_file = Some(flag["--file=".len()..].to_string());
+            }
+            arg => positional.push(arg.to_string()),
+        }
+        i += 1;
+    }
+
+    if let Some(spec) = goal_spec {
+        if !positional.is_empty() {
+            return Err(format!("unexpected positional argument '{}'", positional[0]));
+        }
+        return Ok(TuiTarget::Goal { spec, context_file });
+    }
+
+    if let Some(file_flag) = context_file {
+        if positional.len() > 1 {
+            return Err(format!("unexpected argument '{}'", positional[1]));
+        }
+        return Ok(TuiTarget::File {
+            path: file_flag,
+            theorem: positional.into_iter().next(),
+        });
+    }
+
+    if positional.is_empty() {
+        return Err("missing file path or --goal specification for tui".to_string());
+    }
+    if positional.len() > 2 {
+        return Err(format!("unexpected argument '{}'", positional[2]));
+    }
+    let path = positional[0].clone();
+    let theorem = positional.get(1).cloned();
+    Ok(TuiTarget::File { path, theorem })
+}
+
+fn run_tui_cmd(target: TuiTarget) -> i32 {
+    let session_res = match target {
+        TuiTarget::File { path, theorem } => {
+            ProofSession::from_file(Path::new(&path), theorem.as_deref())
+        }
+        TuiTarget::Goal { spec, context_file } => {
+            let ctx = if let Some(path) = context_file {
+                let source = match fs::read_to_string(&path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("error reading '{}': {}", path, err);
+                        return 1;
+                    }
+                };
+                let decls = match parse_program(&source) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        eprintln!("{}: {}", path, err);
+                        return 1;
+                    }
+                };
+                match check_program(&decls) {
+                    Ok((c, _)) => c,
+                    Err((name, span, err)) => {
+                        eprintln!(
+                            "[FAIL] {} (line {}, col {}): {}",
+                            name, span.line, span.col, err
+                        );
+                        return 1;
+                    }
+                }
+            } else {
+                Context::new()
+            };
+
+            match parse_goal_spec(&spec) {
+                Ok((name, ty)) => ProofSession::new(ctx, name, &ty, None, None),
+                Err(err) => {
+                    eprintln!("invalid --goal specification: {}", err);
+                    return 1;
+                }
+            }
+        }
+    };
+
+    let session = match session_res {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[ERROR] {}", err);
+            return 1;
+        }
+    };
+
+    if let Err(err) = run_tui(session) {
+        eprintln!("TUI error: {}", err);
+        return 1;
+    }
+    0
+}
+
 fn run(args: &[String]) -> i32 {
     if args.is_empty() {
         eprintln!("{}", usage());
@@ -236,6 +383,13 @@ fn run(args: &[String]) -> i32 {
         },
         "prove" | "--prove" => match parse_prove_args(&args[1..]) {
             Ok((prop, depth)) => run_prove(&prop, depth),
+            Err(msg) => {
+                eprintln!("{}\n{}", msg, usage());
+                1
+            }
+        },
+        "tui" | "--tui" | "interactive" => match parse_tui_args(&args[1..]) {
+            Ok(target) => run_tui_cmd(target),
             Err(msg) => {
                 eprintln!("{}\n{}", msg, usage());
                 1
