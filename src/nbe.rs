@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use crate::syntax::{CoreTerm, Ix};
+use crate::syntax::{CoreTerm, HoleId, Ix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Lvl(pub usize);
@@ -85,6 +85,11 @@ impl Value {
 #[derive(Debug, Clone)]
 pub enum Neutral {
     Var(Lvl),
+    Hole {
+        id: HoleId,
+        name: String,
+        args: Vec<Rc<Value>>,
+    },
     App(Box<Neutral>, Rc<Value>),
     Fst(Box<Neutral>),
     Snd(Box<Neutral>),
@@ -224,6 +229,12 @@ pub fn do_absurd(target_ty: Rc<Value>, proof: Rc<Value>) -> Rc<Value> {
 pub fn eval(env: &Env, term: &CoreTerm) -> Rc<Value> {
     match term {
         CoreTerm::Var(ix) => env.lookup(*ix),
+        CoreTerm::Hole { id, name, args } => Rc::new(Value::Neutral(Neutral::Hole {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(|a| eval(env, a)).collect(),
+        })),
+        CoreTerm::Ann(expr, _) => eval(env, expr),
         CoreTerm::Universe(u) => Rc::new(Value::Universe(*u)),
         CoreTerm::Pi {
             name,
@@ -337,6 +348,11 @@ pub fn eval(env: &Env, term: &CoreTerm) -> Rc<Value> {
 fn quote_neutral(depth: usize, neutral: &Neutral) -> CoreTerm {
     match neutral {
         Neutral::Var(Lvl(l)) => CoreTerm::Var(Ix(depth - 1 - *l)),
+        Neutral::Hole { id, name, args } => CoreTerm::Hole {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(|v| quote(depth, v)).collect(),
+        },
         Neutral::App(func, arg) => {
             CoreTerm::App(Box::new(quote_neutral(depth, func)), Box::new(quote(depth, arg)))
         }
@@ -454,6 +470,9 @@ pub fn quote(depth: usize, val: &Rc<Value>) -> CoreTerm {
 }
 
 pub fn quote_typed(depth: usize, ty: &Rc<Value>, val: &Rc<Value>) -> CoreTerm {
+    if matches!(val.as_ref(), Value::Neutral(Neutral::Hole { .. })) {
+        return quote(depth, val);
+    }
     match ty.as_ref() {
         Value::Pi {
             name,
@@ -491,6 +510,18 @@ pub fn quote_typed(depth: usize, ty: &Rc<Value>, val: &Rc<Value>) -> CoreTerm {
 fn conv_neutral(depth: usize, a: &Neutral, b: &Neutral) -> bool {
     match (a, b) {
         (Neutral::Var(l1), Neutral::Var(l2)) => l1 == l2,
+        (
+            Neutral::Hole {
+                id: id1, args: a1, ..
+            },
+            Neutral::Hole {
+                id: id2, args: a2, ..
+            },
+        ) => {
+            id1 == id2
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2.iter()).all(|(x, y)| conv(depth, x, y))
+        }
         (Neutral::App(f1, a1), Neutral::App(f2, a2)) => {
             conv_neutral(depth, f1, f2) && conv(depth, a1, a2)
         }

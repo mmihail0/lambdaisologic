@@ -16,9 +16,13 @@ impl Span {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Ix(pub usize);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HoleId(pub usize);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SurfaceExpr {
     Var(String),
+    Hole(Option<String>),
     Universe(usize),
     Pi {
         param: String,
@@ -89,6 +93,10 @@ pub enum SurfaceExpr {
 impl SurfaceExpr {
     pub fn var(name: impl Into<String>) -> Self {
         Self::Var(name.into())
+    }
+
+    pub fn hole(name: Option<String>) -> Self {
+        Self::Hole(name)
     }
 
     pub fn pi(param: impl Into<String>, domain: SurfaceExpr, codomain: SurfaceExpr) -> Self {
@@ -217,6 +225,7 @@ impl SurfaceExpr {
             | SurfaceExpr::Eq { ty: Some(_), .. }
             | SurfaceExpr::J { .. } => 6,
             SurfaceExpr::Var(_)
+            | SurfaceExpr::Hole(_)
             | SurfaceExpr::Universe(_)
             | SurfaceExpr::Pair(_, _)
             | SurfaceExpr::Nat
@@ -240,6 +249,8 @@ impl SurfaceExpr {
         }
         match self {
             SurfaceExpr::Var(name) => write!(f, "{}", name)?,
+            SurfaceExpr::Hole(None) => write!(f, "?")?,
+            SurfaceExpr::Hole(Some(name)) => write!(f, "?{}", name)?,
             SurfaceExpr::Universe(0) => write!(f, "Type")?,
             SurfaceExpr::Universe(u) => write!(f, "Type {}", u)?,
             SurfaceExpr::Nat => write!(f, "Nat")?,
@@ -459,7 +470,8 @@ pub fn surface_free_vars(expr: &SurfaceExpr) -> HashSet<String> {
             set.insert(name.clone());
             set
         }
-        SurfaceExpr::Universe(_)
+        SurfaceExpr::Hole(_)
+        | SurfaceExpr::Universe(_)
         | SurfaceExpr::Nat
         | SurfaceExpr::Zero
         | SurfaceExpr::Refl
@@ -590,6 +602,91 @@ pub fn surface_free_vars(expr: &SurfaceExpr) -> HashSet<String> {
     }
 }
 
+pub fn surface_has_holes(expr: &SurfaceExpr) -> bool {
+    match expr {
+        SurfaceExpr::Hole(_) => true,
+        SurfaceExpr::Var(_)
+        | SurfaceExpr::Universe(_)
+        | SurfaceExpr::Nat
+        | SurfaceExpr::Zero
+        | SurfaceExpr::Refl
+        | SurfaceExpr::UnitTy
+        | SurfaceExpr::Unit
+        | SurfaceExpr::Void => false,
+        SurfaceExpr::Pi {
+            domain, codomain, ..
+        }
+        | SurfaceExpr::Sigma {
+            domain, codomain, ..
+        } => surface_has_holes(domain) || surface_has_holes(codomain),
+        SurfaceExpr::Lam { param_ty, body, .. } => {
+            param_ty.as_ref().is_some_and(|t| surface_has_holes(t)) || surface_has_holes(body)
+        }
+        SurfaceExpr::App(a, b)
+        | SurfaceExpr::Pair(a, b)
+        | SurfaceExpr::Either(a, b)
+        | SurfaceExpr::Ann(a, b) => surface_has_holes(a) || surface_has_holes(b),
+        SurfaceExpr::Fst(e)
+        | SurfaceExpr::Snd(e)
+        | SurfaceExpr::Succ(e)
+        | SurfaceExpr::Inl(e)
+        | SurfaceExpr::Inr(e) => surface_has_holes(e),
+        SurfaceExpr::Absurd(e, ty) => {
+            surface_has_holes(e) || ty.as_ref().is_some_and(|t| surface_has_holes(t))
+        }
+        SurfaceExpr::NatElim {
+            motive,
+            base,
+            step,
+            target,
+        } => {
+            surface_has_holes(motive)
+                || surface_has_holes(base)
+                || surface_has_holes(step)
+                || surface_has_holes(target)
+        }
+        SurfaceExpr::Eq { ty, lhs, rhs } => {
+            ty.as_ref().is_some_and(|t| surface_has_holes(t))
+                || surface_has_holes(lhs)
+                || surface_has_holes(rhs)
+        }
+        SurfaceExpr::J {
+            ty,
+            motive,
+            refl_case,
+            lhs,
+            rhs,
+            eq_proof,
+        } => {
+            surface_has_holes(ty)
+                || surface_has_holes(motive)
+                || surface_has_holes(refl_case)
+                || surface_has_holes(lhs)
+                || surface_has_holes(rhs)
+                || surface_has_holes(eq_proof)
+        }
+        SurfaceExpr::Case {
+            scrutinee,
+            motive,
+            left_body,
+            right_body,
+            ..
+        } => {
+            surface_has_holes(scrutinee)
+                || motive.as_ref().is_some_and(|(_, m)| surface_has_holes(m))
+                || surface_has_holes(left_body)
+                || surface_has_holes(right_body)
+        }
+        SurfaceExpr::Let {
+            ty, value, body, ..
+        } => {
+            ty.as_ref().is_some_and(|t| surface_has_holes(t))
+                || surface_has_holes(value)
+                || surface_has_holes(body)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SurfaceDecl {
     Def {
@@ -635,6 +732,12 @@ impl fmt::Display for SurfaceDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CoreTerm {
     Var(Ix),
+    Hole {
+        id: HoleId,
+        name: String,
+        args: Vec<CoreTerm>,
+    },
+    Ann(Box<CoreTerm>, Box<CoreTerm>),
     Universe(usize),
     Pi {
         name: String,
@@ -705,6 +808,8 @@ pub enum CoreTerm {
 fn core_uses_var(term: &CoreTerm, target: usize) -> bool {
     match term {
         CoreTerm::Var(Ix(i)) => *i == target,
+        CoreTerm::Hole { args, .. } => args.iter().any(|a| core_uses_var(a, target)),
+        CoreTerm::Ann(e, t) => core_uses_var(e, target) || core_uses_var(t, target),
         CoreTerm::Universe(_)
         | CoreTerm::Nat
         | CoreTerm::Zero
@@ -778,7 +883,7 @@ fn core_uses_var(term: &CoreTerm, target: usize) -> bool {
     }
 }
 
-fn alloc_surface_name(base: &str, env_names: &[String]) -> String {
+pub fn alloc_surface_name(base: &str, env_names: &[String]) -> String {
     let candidate_base = if base.is_empty() || base == "_" {
         "x"
     } else {
@@ -812,6 +917,11 @@ pub fn core_to_surface(term: &CoreTerm, env_names: &[String]) -> SurfaceExpr {
                 SurfaceExpr::Var(format!("_v{}", i))
             }
         }
+        CoreTerm::Hole { name, .. } => SurfaceExpr::Hole(Some(name.clone())),
+        CoreTerm::Ann(expr, ty) => SurfaceExpr::ann(
+            core_to_surface(expr, env_names),
+            core_to_surface(ty, env_names),
+        ),
         CoreTerm::Universe(u) => SurfaceExpr::Universe(*u),
         CoreTerm::Nat => SurfaceExpr::Nat,
         CoreTerm::Zero => SurfaceExpr::Zero,
@@ -915,13 +1025,29 @@ pub fn core_to_surface(term: &CoreTerm, env_names: &[String]) -> SurfaceExpr {
         CoreTerm::Inr(e) => SurfaceExpr::inr(core_to_surface(e, env_names)),
         CoreTerm::Case {
             scrutinee,
-            motive: _,
+            motive,
             left_name,
             left_body,
             right_name,
             right_body,
         } => {
             let s = core_to_surface(scrutinee, env_names);
+            let mot_surface = if let CoreTerm::Lam {
+                name: z_name,
+                body: mot_body,
+            } = motive.as_ref()
+            {
+                if core_uses_var(mot_body, 0) {
+                    let z_fresh = alloc_surface_name(z_name, env_names);
+                    let mut next_z = env_names.to_vec();
+                    next_z.push(z_fresh.clone());
+                    Some((z_fresh, Box::new(core_to_surface(mot_body, &next_z))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let xl = alloc_surface_name(left_name, env_names);
             let mut next_l = env_names.to_vec();
             next_l.push(xl.clone());
@@ -934,7 +1060,7 @@ pub fn core_to_surface(term: &CoreTerm, env_names: &[String]) -> SurfaceExpr {
 
             SurfaceExpr::Case {
                 scrutinee: Box::new(s),
-                motive: None,
+                motive: mot_surface,
                 left_var: xl,
                 left_body: Box::new(lb),
                 right_var: xr,
@@ -954,6 +1080,624 @@ pub fn core_to_surface(term: &CoreTerm, env_names: &[String]) -> SurfaceExpr {
                 body: Box::new(b),
             }
         }
+    }
+}
+
+pub fn core_has_holes(term: &CoreTerm) -> bool {
+    match term {
+        CoreTerm::Hole { .. } => true,
+        CoreTerm::Var(_)
+        | CoreTerm::Universe(_)
+        | CoreTerm::Nat
+        | CoreTerm::Zero
+        | CoreTerm::Refl
+        | CoreTerm::UnitTy
+        | CoreTerm::Unit
+        | CoreTerm::Void => false,
+        CoreTerm::Ann(a, b)
+        | CoreTerm::App(a, b)
+        | CoreTerm::Pair(a, b)
+        | CoreTerm::Either(a, b)
+        | CoreTerm::Absurd {
+            target_ty: a,
+            proof: b,
+        } => core_has_holes(a) || core_has_holes(b),
+        CoreTerm::Pi {
+            domain, codomain, ..
+        }
+        | CoreTerm::Sigma {
+            domain, codomain, ..
+        } => core_has_holes(domain) || core_has_holes(codomain),
+        CoreTerm::Lam { body, .. } => core_has_holes(body),
+        CoreTerm::Fst(e)
+        | CoreTerm::Snd(e)
+        | CoreTerm::Succ(e)
+        | CoreTerm::Inl(e)
+        | CoreTerm::Inr(e) => core_has_holes(e),
+        CoreTerm::NatElim {
+            motive,
+            base,
+            step,
+            target,
+        } => {
+            core_has_holes(motive)
+                || core_has_holes(base)
+                || core_has_holes(step)
+                || core_has_holes(target)
+        }
+        CoreTerm::Eq { ty, lhs, rhs } => {
+            core_has_holes(ty) || core_has_holes(lhs) || core_has_holes(rhs)
+        }
+        CoreTerm::J {
+            ty,
+            motive,
+            refl_case,
+            lhs,
+            rhs,
+            eq_proof,
+        } => {
+            core_has_holes(ty)
+                || core_has_holes(motive)
+                || core_has_holes(refl_case)
+                || core_has_holes(lhs)
+                || core_has_holes(rhs)
+                || core_has_holes(eq_proof)
+        }
+        CoreTerm::Case {
+            scrutinee,
+            motive,
+            left_body,
+            right_body,
+            ..
+        } => {
+            core_has_holes(scrutinee)
+                || core_has_holes(motive)
+                || core_has_holes(left_body)
+                || core_has_holes(right_body)
+        }
+        CoreTerm::Let { val, body, .. } => core_has_holes(val) || core_has_holes(body),
+    }
+}
+
+pub fn shift_core(term: &CoreTerm, cutoff: usize, amount: usize) -> CoreTerm {
+    if amount == 0 {
+        return term.clone();
+    }
+    match term {
+        CoreTerm::Var(Ix(i)) => {
+            if *i >= cutoff {
+                CoreTerm::Var(Ix(*i + amount))
+            } else {
+                CoreTerm::Var(Ix(*i))
+            }
+        }
+        CoreTerm::Hole { id, name, args } => CoreTerm::Hole {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(|a| shift_core(a, cutoff, amount)).collect(),
+        },
+        CoreTerm::Ann(e, t) => CoreTerm::Ann(
+            Box::new(shift_core(e, cutoff, amount)),
+            Box::new(shift_core(t, cutoff, amount)),
+        ),
+        CoreTerm::Universe(u) => CoreTerm::Universe(*u),
+        CoreTerm::Pi {
+            name,
+            domain,
+            codomain,
+        } => CoreTerm::Pi {
+            name: name.clone(),
+            domain: Box::new(shift_core(domain, cutoff, amount)),
+            codomain: Box::new(shift_core(codomain, cutoff + 1, amount)),
+        },
+        CoreTerm::Lam { name, body } => CoreTerm::Lam {
+            name: name.clone(),
+            body: Box::new(shift_core(body, cutoff + 1, amount)),
+        },
+        CoreTerm::App(f, a) => CoreTerm::App(
+            Box::new(shift_core(f, cutoff, amount)),
+            Box::new(shift_core(a, cutoff, amount)),
+        ),
+        CoreTerm::Sigma {
+            name,
+            domain,
+            codomain,
+        } => CoreTerm::Sigma {
+            name: name.clone(),
+            domain: Box::new(shift_core(domain, cutoff, amount)),
+            codomain: Box::new(shift_core(codomain, cutoff + 1, amount)),
+        },
+        CoreTerm::Pair(l, r) => CoreTerm::Pair(
+            Box::new(shift_core(l, cutoff, amount)),
+            Box::new(shift_core(r, cutoff, amount)),
+        ),
+        CoreTerm::Fst(e) => CoreTerm::Fst(Box::new(shift_core(e, cutoff, amount))),
+        CoreTerm::Snd(e) => CoreTerm::Snd(Box::new(shift_core(e, cutoff, amount))),
+        CoreTerm::Nat => CoreTerm::Nat,
+        CoreTerm::Zero => CoreTerm::Zero,
+        CoreTerm::Succ(e) => CoreTerm::Succ(Box::new(shift_core(e, cutoff, amount))),
+        CoreTerm::NatElim {
+            motive,
+            base,
+            step,
+            target,
+        } => CoreTerm::NatElim {
+            motive: Box::new(shift_core(motive, cutoff, amount)),
+            base: Box::new(shift_core(base, cutoff, amount)),
+            step: Box::new(shift_core(step, cutoff, amount)),
+            target: Box::new(shift_core(target, cutoff, amount)),
+        },
+        CoreTerm::Eq { ty, lhs, rhs } => CoreTerm::Eq {
+            ty: Box::new(shift_core(ty, cutoff, amount)),
+            lhs: Box::new(shift_core(lhs, cutoff, amount)),
+            rhs: Box::new(shift_core(rhs, cutoff, amount)),
+        },
+        CoreTerm::Refl => CoreTerm::Refl,
+        CoreTerm::J {
+            ty,
+            motive,
+            refl_case,
+            lhs,
+            rhs,
+            eq_proof,
+        } => CoreTerm::J {
+            ty: Box::new(shift_core(ty, cutoff, amount)),
+            motive: Box::new(shift_core(motive, cutoff, amount)),
+            refl_case: Box::new(shift_core(refl_case, cutoff, amount)),
+            lhs: Box::new(shift_core(lhs, cutoff, amount)),
+            rhs: Box::new(shift_core(rhs, cutoff, amount)),
+            eq_proof: Box::new(shift_core(eq_proof, cutoff, amount)),
+        },
+        CoreTerm::UnitTy => CoreTerm::UnitTy,
+        CoreTerm::Unit => CoreTerm::Unit,
+        CoreTerm::Void => CoreTerm::Void,
+        CoreTerm::Absurd { target_ty, proof } => CoreTerm::Absurd {
+            target_ty: Box::new(shift_core(target_ty, cutoff, amount)),
+            proof: Box::new(shift_core(proof, cutoff, amount)),
+        },
+        CoreTerm::Either(l, r) => CoreTerm::Either(
+            Box::new(shift_core(l, cutoff, amount)),
+            Box::new(shift_core(r, cutoff, amount)),
+        ),
+        CoreTerm::Inl(e) => CoreTerm::Inl(Box::new(shift_core(e, cutoff, amount))),
+        CoreTerm::Inr(e) => CoreTerm::Inr(Box::new(shift_core(e, cutoff, amount))),
+        CoreTerm::Case {
+            scrutinee,
+            motive,
+            left_name,
+            left_body,
+            right_name,
+            right_body,
+        } => CoreTerm::Case {
+            scrutinee: Box::new(shift_core(scrutinee, cutoff, amount)),
+            motive: Box::new(shift_core(motive, cutoff, amount)),
+            left_name: left_name.clone(),
+            left_body: Box::new(shift_core(left_body, cutoff + 1, amount)),
+            right_name: right_name.clone(),
+            right_body: Box::new(shift_core(right_body, cutoff + 1, amount)),
+        },
+        CoreTerm::Let { name, val, body } => CoreTerm::Let {
+            name: name.clone(),
+            val: Box::new(shift_core(val, cutoff, amount)),
+            body: Box::new(shift_core(body, cutoff + 1, amount)),
+        },
+    }
+}
+
+pub fn subst_parallel(term: &CoreTerm, args: &[CoreTerm], offset: usize) -> CoreTerm {
+    match term {
+        CoreTerm::Var(Ix(i)) => {
+            if *i < offset {
+                CoreTerm::Var(Ix(*i))
+            } else {
+                let rel = *i - offset;
+                if rel < args.len() {
+                    shift_core(&args[args.len() - 1 - rel], 0, offset)
+                } else {
+                    CoreTerm::Var(Ix(*i))
+                }
+            }
+        }
+        CoreTerm::Hole {
+            id,
+            name,
+            args: hole_args,
+        } => CoreTerm::Hole {
+            id: *id,
+            name: name.clone(),
+            args: hole_args
+                .iter()
+                .map(|a| subst_parallel(a, args, offset))
+                .collect(),
+        },
+        CoreTerm::Ann(e, t) => CoreTerm::Ann(
+            Box::new(subst_parallel(e, args, offset)),
+            Box::new(subst_parallel(t, args, offset)),
+        ),
+        CoreTerm::Universe(u) => CoreTerm::Universe(*u),
+        CoreTerm::Pi {
+            name,
+            domain,
+            codomain,
+        } => CoreTerm::Pi {
+            name: name.clone(),
+            domain: Box::new(subst_parallel(domain, args, offset)),
+            codomain: Box::new(subst_parallel(codomain, args, offset + 1)),
+        },
+        CoreTerm::Lam { name, body } => CoreTerm::Lam {
+            name: name.clone(),
+            body: Box::new(subst_parallel(body, args, offset + 1)),
+        },
+        CoreTerm::App(f, a) => CoreTerm::App(
+            Box::new(subst_parallel(f, args, offset)),
+            Box::new(subst_parallel(a, args, offset)),
+        ),
+        CoreTerm::Sigma {
+            name,
+            domain,
+            codomain,
+        } => CoreTerm::Sigma {
+            name: name.clone(),
+            domain: Box::new(subst_parallel(domain, args, offset)),
+            codomain: Box::new(subst_parallel(codomain, args, offset + 1)),
+        },
+        CoreTerm::Pair(l, r) => CoreTerm::Pair(
+            Box::new(subst_parallel(l, args, offset)),
+            Box::new(subst_parallel(r, args, offset)),
+        ),
+        CoreTerm::Fst(e) => CoreTerm::Fst(Box::new(subst_parallel(e, args, offset))),
+        CoreTerm::Snd(e) => CoreTerm::Snd(Box::new(subst_parallel(e, args, offset))),
+        CoreTerm::Nat => CoreTerm::Nat,
+        CoreTerm::Zero => CoreTerm::Zero,
+        CoreTerm::Succ(e) => CoreTerm::Succ(Box::new(subst_parallel(e, args, offset))),
+        CoreTerm::NatElim {
+            motive,
+            base,
+            step,
+            target,
+        } => CoreTerm::NatElim {
+            motive: Box::new(subst_parallel(motive, args, offset)),
+            base: Box::new(subst_parallel(base, args, offset)),
+            step: Box::new(subst_parallel(step, args, offset)),
+            target: Box::new(subst_parallel(target, args, offset)),
+        },
+        CoreTerm::Eq { ty, lhs, rhs } => CoreTerm::Eq {
+            ty: Box::new(subst_parallel(ty, args, offset)),
+            lhs: Box::new(subst_parallel(lhs, args, offset)),
+            rhs: Box::new(subst_parallel(rhs, args, offset)),
+        },
+        CoreTerm::Refl => CoreTerm::Refl,
+        CoreTerm::J {
+            ty,
+            motive,
+            refl_case,
+            lhs,
+            rhs,
+            eq_proof,
+        } => CoreTerm::J {
+            ty: Box::new(subst_parallel(ty, args, offset)),
+            motive: Box::new(subst_parallel(motive, args, offset)),
+            refl_case: Box::new(subst_parallel(refl_case, args, offset)),
+            lhs: Box::new(subst_parallel(lhs, args, offset)),
+            rhs: Box::new(subst_parallel(rhs, args, offset)),
+            eq_proof: Box::new(subst_parallel(eq_proof, args, offset)),
+        },
+        CoreTerm::UnitTy => CoreTerm::UnitTy,
+        CoreTerm::Unit => CoreTerm::Unit,
+        CoreTerm::Void => CoreTerm::Void,
+        CoreTerm::Absurd { target_ty, proof } => CoreTerm::Absurd {
+            target_ty: Box::new(subst_parallel(target_ty, args, offset)),
+            proof: Box::new(subst_parallel(proof, args, offset)),
+        },
+        CoreTerm::Either(l, r) => CoreTerm::Either(
+            Box::new(subst_parallel(l, args, offset)),
+            Box::new(subst_parallel(r, args, offset)),
+        ),
+        CoreTerm::Inl(e) => CoreTerm::Inl(Box::new(subst_parallel(e, args, offset))),
+        CoreTerm::Inr(e) => CoreTerm::Inr(Box::new(subst_parallel(e, args, offset))),
+        CoreTerm::Case {
+            scrutinee,
+            motive,
+            left_name,
+            left_body,
+            right_name,
+            right_body,
+        } => CoreTerm::Case {
+            scrutinee: Box::new(subst_parallel(scrutinee, args, offset)),
+            motive: Box::new(subst_parallel(motive, args, offset)),
+            left_name: left_name.clone(),
+            left_body: Box::new(subst_parallel(left_body, args, offset + 1)),
+            right_name: right_name.clone(),
+            right_body: Box::new(subst_parallel(right_body, args, offset + 1)),
+        },
+        CoreTerm::Let { name, val, body } => CoreTerm::Let {
+            name: name.clone(),
+            val: Box::new(subst_parallel(val, args, offset)),
+            body: Box::new(subst_parallel(body, args, offset + 1)),
+        },
+    }
+}
+
+pub fn instantiate_hole(term: &CoreTerm, target: HoleId, replacement: &CoreTerm) -> CoreTerm {
+    match term {
+        CoreTerm::Var(ix) => CoreTerm::Var(*ix),
+        CoreTerm::Hole { id, name, args } => {
+            let inst_args: Vec<CoreTerm> = args
+                .iter()
+                .map(|a| instantiate_hole(a, target, replacement))
+                .collect();
+            if *id == target {
+                subst_parallel(replacement, &inst_args, 0)
+            } else {
+                CoreTerm::Hole {
+                    id: *id,
+                    name: name.clone(),
+                    args: inst_args,
+                }
+            }
+        }
+        CoreTerm::Ann(e, t) => CoreTerm::Ann(
+            Box::new(instantiate_hole(e, target, replacement)),
+            Box::new(instantiate_hole(t, target, replacement)),
+        ),
+        CoreTerm::Universe(u) => CoreTerm::Universe(*u),
+        CoreTerm::Pi {
+            name,
+            domain,
+            codomain,
+        } => CoreTerm::Pi {
+            name: name.clone(),
+            domain: Box::new(instantiate_hole(domain, target, replacement)),
+            codomain: Box::new(instantiate_hole(codomain, target, replacement)),
+        },
+        CoreTerm::Lam { name, body } => CoreTerm::Lam {
+            name: name.clone(),
+            body: Box::new(instantiate_hole(body, target, replacement)),
+        },
+        CoreTerm::App(f, a) => CoreTerm::App(
+            Box::new(instantiate_hole(f, target, replacement)),
+            Box::new(instantiate_hole(a, target, replacement)),
+        ),
+        CoreTerm::Sigma {
+            name,
+            domain,
+            codomain,
+        } => CoreTerm::Sigma {
+            name: name.clone(),
+            domain: Box::new(instantiate_hole(domain, target, replacement)),
+            codomain: Box::new(instantiate_hole(codomain, target, replacement)),
+        },
+        CoreTerm::Pair(l, r) => CoreTerm::Pair(
+            Box::new(instantiate_hole(l, target, replacement)),
+            Box::new(instantiate_hole(r, target, replacement)),
+        ),
+        CoreTerm::Fst(e) => CoreTerm::Fst(Box::new(instantiate_hole(e, target, replacement))),
+        CoreTerm::Snd(e) => CoreTerm::Snd(Box::new(instantiate_hole(e, target, replacement))),
+        CoreTerm::Nat => CoreTerm::Nat,
+        CoreTerm::Zero => CoreTerm::Zero,
+        CoreTerm::Succ(e) => CoreTerm::Succ(Box::new(instantiate_hole(e, target, replacement))),
+        CoreTerm::NatElim {
+            motive,
+            base,
+            step,
+            target: t,
+        } => CoreTerm::NatElim {
+            motive: Box::new(instantiate_hole(motive, target, replacement)),
+            base: Box::new(instantiate_hole(base, target, replacement)),
+            step: Box::new(instantiate_hole(step, target, replacement)),
+            target: Box::new(instantiate_hole(t, target, replacement)),
+        },
+        CoreTerm::Eq { ty, lhs, rhs } => CoreTerm::Eq {
+            ty: Box::new(instantiate_hole(ty, target, replacement)),
+            lhs: Box::new(instantiate_hole(lhs, target, replacement)),
+            rhs: Box::new(instantiate_hole(rhs, target, replacement)),
+        },
+        CoreTerm::Refl => CoreTerm::Refl,
+        CoreTerm::J {
+            ty,
+            motive,
+            refl_case,
+            lhs,
+            rhs,
+            eq_proof,
+        } => CoreTerm::J {
+            ty: Box::new(instantiate_hole(ty, target, replacement)),
+            motive: Box::new(instantiate_hole(motive, target, replacement)),
+            refl_case: Box::new(instantiate_hole(refl_case, target, replacement)),
+            lhs: Box::new(instantiate_hole(lhs, target, replacement)),
+            rhs: Box::new(instantiate_hole(rhs, target, replacement)),
+            eq_proof: Box::new(instantiate_hole(eq_proof, target, replacement)),
+        },
+        CoreTerm::UnitTy => CoreTerm::UnitTy,
+        CoreTerm::Unit => CoreTerm::Unit,
+        CoreTerm::Void => CoreTerm::Void,
+        CoreTerm::Absurd { target_ty, proof } => CoreTerm::Absurd {
+            target_ty: Box::new(instantiate_hole(target_ty, target, replacement)),
+            proof: Box::new(instantiate_hole(proof, target, replacement)),
+        },
+        CoreTerm::Either(l, r) => CoreTerm::Either(
+            Box::new(instantiate_hole(l, target, replacement)),
+            Box::new(instantiate_hole(r, target, replacement)),
+        ),
+        CoreTerm::Inl(e) => CoreTerm::Inl(Box::new(instantiate_hole(e, target, replacement))),
+        CoreTerm::Inr(e) => CoreTerm::Inr(Box::new(instantiate_hole(e, target, replacement))),
+        CoreTerm::Case {
+            scrutinee,
+            motive,
+            left_name,
+            left_body,
+            right_name,
+            right_body,
+        } => CoreTerm::Case {
+            scrutinee: Box::new(instantiate_hole(scrutinee, target, replacement)),
+            motive: Box::new(instantiate_hole(motive, target, replacement)),
+            left_name: left_name.clone(),
+            left_body: Box::new(instantiate_hole(left_body, target, replacement)),
+            right_name: right_name.clone(),
+            right_body: Box::new(instantiate_hole(right_body, target, replacement)),
+        },
+        CoreTerm::Let { name, val, body } => CoreTerm::Let {
+            name: name.clone(),
+            val: Box::new(instantiate_hole(val, target, replacement)),
+            body: Box::new(instantiate_hole(body, target, replacement)),
+        },
+    }
+}
+
+pub fn abstract_var_to_binder(
+    term: &CoreTerm,
+    target_ix: usize,
+    inner_binders: usize,
+) -> CoreTerm {
+    match term {
+        CoreTerm::Var(Ix(i)) => {
+            if *i < inner_binders {
+                CoreTerm::Var(Ix(*i))
+            } else if *i == target_ix + inner_binders {
+                CoreTerm::Var(Ix(inner_binders))
+            } else {
+                CoreTerm::Var(Ix(*i + 1))
+            }
+        }
+        CoreTerm::Hole { id, name, args } => CoreTerm::Hole {
+            id: *id,
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| abstract_var_to_binder(a, target_ix, inner_binders))
+                .collect(),
+        },
+        CoreTerm::Ann(e, t) => CoreTerm::Ann(
+            Box::new(abstract_var_to_binder(e, target_ix, inner_binders)),
+            Box::new(abstract_var_to_binder(t, target_ix, inner_binders)),
+        ),
+        CoreTerm::Universe(u) => CoreTerm::Universe(*u),
+        CoreTerm::Pi {
+            name,
+            domain,
+            codomain,
+        } => CoreTerm::Pi {
+            name: name.clone(),
+            domain: Box::new(abstract_var_to_binder(domain, target_ix, inner_binders)),
+            codomain: Box::new(abstract_var_to_binder(
+                codomain,
+                target_ix,
+                inner_binders + 1,
+            )),
+        },
+        CoreTerm::Lam { name, body } => CoreTerm::Lam {
+            name: name.clone(),
+            body: Box::new(abstract_var_to_binder(body, target_ix, inner_binders + 1)),
+        },
+        CoreTerm::App(f, a) => CoreTerm::App(
+            Box::new(abstract_var_to_binder(f, target_ix, inner_binders)),
+            Box::new(abstract_var_to_binder(a, target_ix, inner_binders)),
+        ),
+        CoreTerm::Sigma {
+            name,
+            domain,
+            codomain,
+        } => CoreTerm::Sigma {
+            name: name.clone(),
+            domain: Box::new(abstract_var_to_binder(domain, target_ix, inner_binders)),
+            codomain: Box::new(abstract_var_to_binder(
+                codomain,
+                target_ix,
+                inner_binders + 1,
+            )),
+        },
+        CoreTerm::Pair(l, r) => CoreTerm::Pair(
+            Box::new(abstract_var_to_binder(l, target_ix, inner_binders)),
+            Box::new(abstract_var_to_binder(r, target_ix, inner_binders)),
+        ),
+        CoreTerm::Fst(e) => {
+            CoreTerm::Fst(Box::new(abstract_var_to_binder(e, target_ix, inner_binders)))
+        }
+        CoreTerm::Snd(e) => {
+            CoreTerm::Snd(Box::new(abstract_var_to_binder(e, target_ix, inner_binders)))
+        }
+        CoreTerm::Nat => CoreTerm::Nat,
+        CoreTerm::Zero => CoreTerm::Zero,
+        CoreTerm::Succ(e) => {
+            CoreTerm::Succ(Box::new(abstract_var_to_binder(e, target_ix, inner_binders)))
+        }
+        CoreTerm::NatElim {
+            motive,
+            base,
+            step,
+            target,
+        } => CoreTerm::NatElim {
+            motive: Box::new(abstract_var_to_binder(motive, target_ix, inner_binders)),
+            base: Box::new(abstract_var_to_binder(base, target_ix, inner_binders)),
+            step: Box::new(abstract_var_to_binder(step, target_ix, inner_binders)),
+            target: Box::new(abstract_var_to_binder(target, target_ix, inner_binders)),
+        },
+        CoreTerm::Eq { ty, lhs, rhs } => CoreTerm::Eq {
+            ty: Box::new(abstract_var_to_binder(ty, target_ix, inner_binders)),
+            lhs: Box::new(abstract_var_to_binder(lhs, target_ix, inner_binders)),
+            rhs: Box::new(abstract_var_to_binder(rhs, target_ix, inner_binders)),
+        },
+        CoreTerm::Refl => CoreTerm::Refl,
+        CoreTerm::J {
+            ty,
+            motive,
+            refl_case,
+            lhs,
+            rhs,
+            eq_proof,
+        } => CoreTerm::J {
+            ty: Box::new(abstract_var_to_binder(ty, target_ix, inner_binders)),
+            motive: Box::new(abstract_var_to_binder(motive, target_ix, inner_binders)),
+            refl_case: Box::new(abstract_var_to_binder(refl_case, target_ix, inner_binders)),
+            lhs: Box::new(abstract_var_to_binder(lhs, target_ix, inner_binders)),
+            rhs: Box::new(abstract_var_to_binder(rhs, target_ix, inner_binders)),
+            eq_proof: Box::new(abstract_var_to_binder(eq_proof, target_ix, inner_binders)),
+        },
+        CoreTerm::UnitTy => CoreTerm::UnitTy,
+        CoreTerm::Unit => CoreTerm::Unit,
+        CoreTerm::Void => CoreTerm::Void,
+        CoreTerm::Absurd { target_ty, proof } => CoreTerm::Absurd {
+            target_ty: Box::new(abstract_var_to_binder(target_ty, target_ix, inner_binders)),
+            proof: Box::new(abstract_var_to_binder(proof, target_ix, inner_binders)),
+        },
+        CoreTerm::Either(l, r) => CoreTerm::Either(
+            Box::new(abstract_var_to_binder(l, target_ix, inner_binders)),
+            Box::new(abstract_var_to_binder(r, target_ix, inner_binders)),
+        ),
+        CoreTerm::Inl(e) => {
+            CoreTerm::Inl(Box::new(abstract_var_to_binder(e, target_ix, inner_binders)))
+        }
+        CoreTerm::Inr(e) => {
+            CoreTerm::Inr(Box::new(abstract_var_to_binder(e, target_ix, inner_binders)))
+        }
+        CoreTerm::Case {
+            scrutinee,
+            motive,
+            left_name,
+            left_body,
+            right_name,
+            right_body,
+        } => CoreTerm::Case {
+            scrutinee: Box::new(abstract_var_to_binder(scrutinee, target_ix, inner_binders)),
+            motive: Box::new(abstract_var_to_binder(motive, target_ix, inner_binders)),
+            left_name: left_name.clone(),
+            left_body: Box::new(abstract_var_to_binder(
+                left_body,
+                target_ix,
+                inner_binders + 1,
+            )),
+            right_name: right_name.clone(),
+            right_body: Box::new(abstract_var_to_binder(
+                right_body,
+                target_ix,
+                inner_binders + 1,
+            )),
+        },
+        CoreTerm::Let { name, val, body } => CoreTerm::Let {
+            name: name.clone(),
+            val: Box::new(abstract_var_to_binder(val, target_ix, inner_binders)),
+            body: Box::new(abstract_var_to_binder(body, target_ix, inner_binders + 1)),
+        },
     }
 }
 

@@ -34,6 +34,7 @@ impl std::error::Error for ParseError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TokenKind {
     Ident(String),
+    Hole(Option<String>),
     Int(usize),
     Theorem,
     Lemma,
@@ -93,6 +94,8 @@ impl TokenKind {
     fn describe(&self) -> String {
         match self {
             TokenKind::Ident(s) => format!("identifier '{}'", s),
+            TokenKind::Hole(None) => "'?'".to_string(),
+            TokenKind::Hole(Some(s)) => format!("'?{}'", s),
             TokenKind::Int(n) => format!("integer '{}'", n),
             TokenKind::Theorem => "'theorem'".to_string(),
             TokenKind::Lemma => "'lemma'".to_string(),
@@ -154,11 +157,14 @@ impl TokenKind {
 struct Token {
     kind: TokenKind,
     span: Span,
+    start_byte: usize,
+    end_byte: usize,
 }
 
 struct Lexer {
     chars: Vec<char>,
     pos: usize,
+    byte_pos: usize,
     line: usize,
     col: usize,
 }
@@ -168,6 +174,7 @@ impl Lexer {
         Self {
             chars: input.chars().collect(),
             pos: 0,
+            byte_pos: 0,
             line: 1,
             col: 1,
         }
@@ -188,6 +195,7 @@ impl Lexer {
     fn advance(&mut self) -> Option<char> {
         let ch = self.chars.get(self.pos).copied()?;
         self.pos += 1;
+        self.byte_pos += ch.len_utf8();
         if ch == '\n' {
             self.line += 1;
             self.col = 1;
@@ -285,10 +293,13 @@ impl Lexer {
         loop {
             self.skip_whitespace_and_comments()?;
             let span = self.span();
+            let start_byte = self.byte_pos;
             let Some(ch) = self.peek() else {
                 tokens.push(Token {
                     kind: TokenKind::Eof,
                     span,
+                    start_byte,
+                    end_byte: start_byte,
                 });
                 return Ok(tokens);
             };
@@ -326,6 +337,22 @@ impl Lexer {
                     "Bot" | "Void" | "False" => TokenKind::Bot,
                     "Either" => TokenKind::Either,
                     _ => TokenKind::Ident(word),
+                }
+            } else if ch == '?' {
+                self.advance();
+                let mut name = String::new();
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '\'' {
+                        name.push(c);
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                if name.is_empty() {
+                    TokenKind::Hole(None)
+                } else {
+                    TokenKind::Hole(Some(name))
                 }
             } else if ch.is_ascii_digit() {
                 TokenKind::Int(self.read_number(span)?)
@@ -440,7 +467,13 @@ impl Lexer {
                     }
                 }
             };
-            tokens.push(Token { kind, span });
+            let end_byte = self.byte_pos;
+            tokens.push(Token {
+                kind,
+                span,
+                start_byte,
+                end_byte,
+            });
         }
     }
 }
@@ -792,6 +825,7 @@ impl Parser {
         matches!(
             self.current().kind,
             TokenKind::Ident(_)
+                | TokenKind::Hole(_)
                 | TokenKind::Int(_)
                 | TokenKind::TypeKw
                 | TokenKind::Nat
@@ -939,6 +973,11 @@ impl Parser {
                 let (name, _) = self.expect_ident()?;
                 Ok(SurfaceExpr::Var(name))
             }
+            TokenKind::Hole(name) => {
+                let hole_name = name.clone();
+                self.bump();
+                Ok(SurfaceExpr::Hole(hole_name))
+            }
             TokenKind::LParen => {
                 self.bump();
                 if self.eat(&TokenKind::RParen) {
@@ -962,7 +1001,7 @@ impl Parser {
         }
     }
 
-    fn parse_program(&mut self) -> Result<Vec<SurfaceDecl>, ParseError> {
+    fn parse_program_with_body_spans(&mut self) -> Result<Vec<(SurfaceDecl, Option<(usize, usize)>)>, ParseError> {
         let mut decls = Vec::new();
         while !self.at_eof() {
             let span = self.current().span;
@@ -971,7 +1010,7 @@ impl Parser {
                 self.expect(TokenKind::Colon)?;
                 let ty = self.parse_expr(false)?;
                 let _ = self.eat(&TokenKind::Semi);
-                decls.push(SurfaceDecl::Axiom { name, ty, span });
+                decls.push((SurfaceDecl::Axiom { name, ty, span }, None));
             } else if self.eat(&TokenKind::Theorem)
                 || self.eat(&TokenKind::Lemma)
                 || self.eat(&TokenKind::Def)
@@ -980,19 +1019,32 @@ impl Parser {
                 self.expect(TokenKind::Colon)?;
                 let ty = self.parse_expr(false)?;
                 self.expect(TokenKind::Eq)?;
+                let body_start = self.current().start_byte;
                 let body = self.parse_expr(true)?;
+                let body_end = self.tokens[self.pos - 1].end_byte;
                 let _ = self.eat(&TokenKind::Semi);
-                decls.push(SurfaceDecl::Def {
-                    name,
-                    ty,
-                    body,
-                    span,
-                });
+                decls.push((
+                    SurfaceDecl::Def {
+                        name,
+                        ty,
+                        body,
+                        span,
+                    },
+                    Some((body_start, body_end)),
+                ));
             } else {
                 return Err(self.error_here("expected 'theorem', 'lemma', 'def', or 'axiom'"));
             }
         }
         Ok(decls)
+    }
+
+    fn parse_program(&mut self) -> Result<Vec<SurfaceDecl>, ParseError> {
+        Ok(self
+            .parse_program_with_body_spans()?
+            .into_iter()
+            .map(|(decl, _)| decl)
+            .collect())
     }
 }
 
@@ -1006,10 +1058,43 @@ pub fn parse_expr(input: &str) -> Result<SurfaceExpr, ParseError> {
     Ok(expr)
 }
 
+pub fn parse_goal_spec(input: &str) -> Result<(String, SurfaceExpr), ParseError> {
+    let tokens = Lexer::new(input).tokenize()?;
+    let mut parser = Parser::new(tokens);
+    let (name, _) = parser.expect_ident()?;
+    parser.expect(TokenKind::Colon)?;
+    let ty = parser.parse_expr(true)?;
+    if !parser.at_eof() {
+        return Err(parser.error_here("unexpected trailing token in goal specification"));
+    }
+    Ok((name, ty))
+}
+
 pub fn parse_program(input: &str) -> Result<Vec<SurfaceDecl>, ParseError> {
     let tokens = Lexer::new(input).tokenize()?;
     let mut parser = Parser::new(tokens);
     parser.parse_program()
+}
+
+pub fn replace_decl_body_in_source(
+    source: &str,
+    target_name: &str,
+    new_body: &str,
+) -> Result<String, ParseError> {
+    let tokens = Lexer::new(source).tokenize()?;
+    let mut parser = Parser::new(tokens);
+    let items = parser.parse_program_with_body_spans()?;
+    for (decl, span_opt) in items {
+        if let (SurfaceDecl::Def { name, .. }, Some((start, end))) = (decl, span_opt) {
+            if name == target_name {
+                return Ok(format!("{}{}{}", &source[..start], new_body, &source[end..]));
+            }
+        }
+    }
+    Err(ParseError::new(
+        Span::new(1, 1),
+        format!("theorem or def '{}' not found in source", target_name),
+    ))
 }
 
 #[cfg(test)]
