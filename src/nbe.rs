@@ -646,11 +646,11 @@ pub fn conv(depth: usize, a: &Rc<Value>, b: &Rc<Value>) -> bool {
                 &apply_closure(b2, v),
             )
         }
-        (Value::Lam { body, .. }, _) => {
+        (Value::Lam { body, .. }, Value::Neutral(_)) => {
             let v = Value::var(Lvl(depth));
             conv(depth + 1, &apply_closure(body, v.clone()), &do_app(b.clone(), v))
         }
-        (_, Value::Lam { body, .. }) => {
+        (Value::Neutral(_), Value::Lam { body, .. }) => {
             let v = Value::var(Lvl(depth));
             conv(depth + 1, &do_app(a.clone(), v.clone()), &apply_closure(body, v))
         }
@@ -675,10 +675,10 @@ pub fn conv(depth: usize, a: &Rc<Value>, b: &Rc<Value>) -> bool {
                 )
         }
         (Value::Pair(l1, r1), Value::Pair(l2, r2)) => conv(depth, l1, l2) && conv(depth, r1, r2),
-        (Value::Pair(l, r), _) => {
+        (Value::Pair(l, r), Value::Neutral(_)) => {
             conv(depth, l, &do_fst(b.clone())) && conv(depth, r, &do_snd(b.clone()))
         }
-        (_, Value::Pair(l, r)) => {
+        (Value::Neutral(_), Value::Pair(l, r)) => {
             conv(depth, &do_fst(a.clone()), l) && conv(depth, &do_snd(a.clone()), r)
         }
         (Value::Nat, Value::Nat)

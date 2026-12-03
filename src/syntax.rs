@@ -805,7 +805,7 @@ pub enum CoreTerm {
     },
 }
 
-fn core_uses_var(term: &CoreTerm, target: usize) -> bool {
+pub fn core_uses_var(term: &CoreTerm, target: usize) -> bool {
     match term {
         CoreTerm::Var(Ix(i)) => *i == target,
         CoreTerm::Hole { args, .. } => args.iter().any(|a| core_uses_var(a, target)),
