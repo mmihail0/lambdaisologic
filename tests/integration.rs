@@ -11,15 +11,11 @@ use curry_howard::syntax::{
     core_has_holes, core_to_surface, instantiate_hole, surface_has_holes, CoreTerm, HoleId, Ix,
     SurfaceDecl,
 };
-use curry_howard::tactics::ProofSession;
-use curry_howard::tui::{draw_ui, StatusMessage, TuiApp};
+use curry_howard::tactics::{format_expr_display, ProofSession};
 use curry_howard::typecheck::{
     check, check_program, check_program_with_holes, check_with_holes, infer, Context,
     HoleCollector, TypeError,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::backend::TestBackend;
-use ratatui::Terminal;
 
 fn unique_temp_path(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -433,57 +429,80 @@ fn dependent_case_and_apply_cong_tactics() {
 }
 
 #[test]
-fn tui_interactive_workflow_undo_redo_cycle_and_save() {
-    let (name, goal_ty) = parse_goal_spec("pair_dup : (A : Type) -> A -> A * A").unwrap();
-    let session = ProofSession::new(Context::new(), name, &goal_ty, None, None).unwrap();
-    let mut app = TuiApp::new(session);
+fn headless_session_api_undo_redo_inspection_and_file_roundtrip() {
+    let bin = env!("CARGO_BIN_EXE_curry-howard");
+    let skeleton_src = "\
+def add : Nat -> Nat -> Nat = \\m n. natElim (\\k. Nat) n (\\k rec. succ rec) m
+theorem pair_dup : (A : Type) -> A -> A * A = ?
+theorem add_zero_r : forall (n : Nat), Eq Nat (add n 0) n = ?
+";
+    let tmp_path = unique_temp_path("headless_gui_roundtrip");
+    fs::write(&tmp_path, skeleton_src).unwrap();
 
-    let send_line = |app: &mut TuiApp, s: &str| {
-        for ch in s.chars() {
-            app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-        }
-        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    };
+    let list = ProofSession::list_theorems_in_file(&tmp_path).unwrap();
+    assert_eq!(list.len(), 3);
+    assert!(!list[0].has_holes);
+    assert!(list[1].has_holes);
+    assert!(list[2].has_holes);
 
-    send_line(&mut app, "intros A x");
-    send_line(&mut app, "split");
-    assert_eq!(app.session.state.goals.len(), 2);
+    let mut s1 = ProofSession::from_file(&tmp_path, Some("pair_dup")).unwrap();
+    assert!(!s1.can_undo());
+    assert!(!s1.can_redo());
+    let uni_sig = format_expr_display(&s1.theorem_ty_surface, true);
+    assert!(uni_sig.contains('→'));
+    assert!(uni_sig.contains('×'));
 
-    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(app.session.state.active_goal_idx, 1);
+    s1.apply_tactic_str("intros A x").unwrap();
+    assert!(s1.can_undo());
+    s1.apply_tactic_str("split").unwrap();
+    assert_eq!(s1.open_goals().len(), 2);
 
-    send_line(&mut app, "assumption");
-    assert_eq!(app.session.state.goals.len(), 1);
+    s1.next_goal().unwrap();
+    assert_eq!(s1.active_goal_index(), 1);
+    s1.apply_tactic_str("assumption").unwrap();
+    assert_eq!(s1.open_goals().len(), 1);
 
-    app.handle_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
-    assert_eq!(app.session.state.goals.len(), 2);
+    s1.undo().unwrap();
+    assert_eq!(s1.open_goals().len(), 2);
+    assert!(s1.can_redo());
 
-    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
-    assert_eq!(app.session.state.goals.len(), 1);
+    s1.redo().unwrap();
+    assert_eq!(s1.open_goals().len(), 1);
+    s1.apply_tactic_str("assumption").unwrap();
+    assert!(s1.is_complete());
+    assert!(s1.verification_status().is_ok());
+    s1.save_to_file(None).unwrap();
 
-    send_line(&mut app, "assumption");
-    assert!(app.session.is_complete());
-    assert!(matches!(app.status, StatusMessage::Success(_)));
-
-    let save_path = unique_temp_path("tui_saved");
-    send_line(&mut app, &format!("save {}", save_path.display()));
-    assert!(save_path.exists());
-    let saved_src = fs::read_to_string(&save_path).unwrap();
-    let _ = fs::remove_file(&save_path);
-    check_program(&parse_program(&saved_src).unwrap()).unwrap();
-
-    let backend = TestBackend::new(110, 32);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal.draw(|f| draw_ui(f, &app)).unwrap();
-    let screen: String = terminal
-        .backend()
-        .buffer()
-        .content()
+    let mut s2 = ProofSession::from_file(&tmp_path, Some("add_zero_r")).unwrap();
+    s2.apply_tactic_str("intro n").unwrap();
+    let hyps = s2.active_hypotheses_with_actions();
+    assert_eq!(hyps.len(), 1);
+    assert!(hyps[0].1.iter().any(|a| a.starts_with("induction n")));
+    s2.apply_tactic_str(&hyps[0].1[0]).unwrap();
+    s2.apply_tactic_str("refl").unwrap();
+    let step_hyps = s2.active_hypotheses_with_actions();
+    let rw_cmd = step_hyps
         .iter()
-        .map(|c| c.symbol())
-        .collect();
-    assert!(screen.contains("pair_dup"));
-    assert!(screen.contains("[QED]"));
+        .flat_map(|(_, acts)| acts.iter())
+        .find(|a| a.starts_with("rewrite ih"))
+        .unwrap()
+        .clone();
+    s2.apply_tactic_str(&rw_cmd).unwrap();
+    s2.apply_tactic_str("refl").unwrap();
+    assert!(s2.verification_status().is_ok());
+    s2.save_to_file(None).unwrap();
+
+    let check_out = Command::new(bin).arg("check").arg(&tmp_path).output().unwrap();
+    let _ = fs::remove_file(&tmp_path);
+    assert!(check_out.status.success());
+    let stdout = String::from_utf8_lossy(&check_out.stdout);
+    assert!(stdout.contains("[OK] pair_dup"));
+    assert!(stdout.contains("[OK] add_zero_r"));
+    assert!(!stdout.contains("[HOLE]"));
+
+    let (gname, gty) = parse_goal_spec("k : (A B : Type) -> A -> B -> A").unwrap();
+    let s3 = ProofSession::new(Context::new(), gname, &gty, None, None).unwrap();
+    assert!(s3.suggested_goal_tactics().iter().any(|(l, _)| *l == "intro"));
 }
 
 #[test]
@@ -521,4 +540,14 @@ fn cli_check_interactive_and_tui_arg_validation() {
         .output()
         .unwrap();
     assert!(!bad_goal.status.success());
+
+    let bad_gui_goal = Command::new(bin)
+        .args(["gui", "--goal", "bad spec without colon"])
+        .output()
+        .unwrap();
+    assert!(!bad_gui_goal.status.success());
+
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("curry-howard gui"));
 }

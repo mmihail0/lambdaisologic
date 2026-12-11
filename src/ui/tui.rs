@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
-use crate::tactics::ProofSession;
+use curry_howard::tactics::ProofSession;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusMessage {
@@ -729,8 +729,8 @@ pub fn run_tui(session: ProofSession) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::parse_expr;
-    use crate::typecheck::Context;
+    use curry_howard::parser::parse_expr;
+    use curry_howard::typecheck::Context;
     use ratatui::backend::TestBackend;
 
     #[test]

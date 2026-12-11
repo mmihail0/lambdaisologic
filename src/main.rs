@@ -1,3 +1,5 @@
+mod ui;
+
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -8,12 +10,13 @@ use curry_howard::parser::{parse_expr, parse_goal_spec, parse_program};
 use curry_howard::search::{prove, DEFAULT_SEARCH_DEPTH};
 use curry_howard::syntax::core_to_surface;
 use curry_howard::tactics::ProofSession;
-use curry_howard::tui::run_tui;
 use curry_howard::typecheck::{check_program_with_holes, infer, Context};
+use ui::gui::run_gui;
+use ui::tui::run_tui;
 
 fn usage() -> String {
     format!(
-        "usage:\n  curry-howard check <file.ch>\n  curry-howard eval [-f <file.ch>] <expr>\n  curry-howard prove <proposition> [--depth <n>]\n  curry-howard tui <file.ch> [theorem]\n  curry-howard tui --goal \"<name> : <type>\" [-f <file.ch>]\n\noptions:\n  --check <file.ch>          elaborate, check, and normalize a dependent file\n  --eval <expr>              evaluate an expression to normal form\n  -f, --file <file.ch>       load context definitions for eval or tui\n  --prove <proposition>      search for an intuitionistic proof term\n  -d, --depth <n>            maximum proof search depth (default: {})\n  --tui, interactive         launch interactive tactic prover TUI\n  -g, --goal \"<n> : <ty>\"    prove a statement interactively in the TUI\n  -h, --help                 show this help message",
+        "usage:\n  curry-howard check <file.ch>\n  curry-howard eval [-f <file.ch>] <expr>\n  curry-howard prove <proposition> [--depth <n>]\n  curry-howard tui <file.ch> [theorem]\n  curry-howard tui --goal \"<name> : <type>\" [-f <file.ch>]\n  curry-howard gui [<file.ch> [theorem] | --goal \"<name> : <type>\" [-f <file.ch>]]\n\noptions:\n  --check <file.ch>          elaborate, check, and normalize a dependent file\n  --eval <expr>              evaluate an expression to normal form\n  -f, --file <file.ch>       load context definitions for eval, tui, or gui\n  --prove <proposition>      search for an intuitionistic proof term\n  -d, --depth <n>            maximum proof search depth (default: {})\n  --tui, interactive         launch interactive tactic prover TUI\n  --gui                      launch native desktop GUI proof assistant\n  -g, --goal \"<n> : <ty>\"    prove a statement interactively in tui or gui\n  -h, --help                 show this help message",
         DEFAULT_SEARCH_DEPTH
     )
 }
@@ -296,52 +299,37 @@ fn parse_tui_args(args: &[String]) -> Result<TuiTarget, String> {
     Ok(TuiTarget::File { path, theorem })
 }
 
-fn run_tui_cmd(target: TuiTarget) -> i32 {
-    let session_res = match target {
+fn build_session_from_target(target: TuiTarget) -> Result<ProofSession, String> {
+    match target {
         TuiTarget::File { path, theorem } => {
             ProofSession::from_file(Path::new(&path), theorem.as_deref())
         }
         TuiTarget::Goal { spec, context_file } => {
             let ctx = if let Some(path) = context_file {
-                let source = match fs::read_to_string(&path) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        eprintln!("error reading '{}': {}", path, err);
-                        return 1;
-                    }
-                };
-                let decls = match parse_program(&source) {
-                    Ok(d) => d,
-                    Err(err) => {
-                        eprintln!("{}: {}", path, err);
-                        return 1;
-                    }
-                };
-                match check_program_with_holes(&decls) {
-                    Ok((c, _)) => c,
-                    Err((name, span, err)) => {
-                        eprintln!(
+                let source = fs::read_to_string(&path)
+                    .map_err(|err| format!("error reading '{}': {}", path, err))?;
+                let decls = parse_program(&source).map_err(|err| format!("{}: {}", path, err))?;
+                check_program_with_holes(&decls)
+                    .map_err(|(name, span, err)| {
+                        format!(
                             "[FAIL] {} (line {}, col {}): {}",
                             name, span.line, span.col, err
-                        );
-                        return 1;
-                    }
-                }
+                        )
+                    })?
+                    .0
             } else {
                 Context::new()
             };
 
-            match parse_goal_spec(&spec) {
-                Ok((name, ty)) => ProofSession::new(ctx, name, &ty, None, None),
-                Err(err) => {
-                    eprintln!("invalid --goal specification: {}", err);
-                    return 1;
-                }
-            }
+            let (name, ty) =
+                parse_goal_spec(&spec).map_err(|err| format!("invalid --goal specification: {}", err))?;
+            ProofSession::new(ctx, name, &ty, None, None)
         }
-    };
+    }
+}
 
-    let session = match session_res {
+fn run_tui_cmd(target: TuiTarget) -> i32 {
+    let session = match build_session_from_target(target) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("[ERROR] {}", err);
@@ -351,6 +339,32 @@ fn run_tui_cmd(target: TuiTarget) -> i32 {
 
     if let Err(err) = run_tui(session) {
         eprintln!("TUI error: {}", err);
+        return 1;
+    }
+    0
+}
+
+fn run_gui_cmd(args: &[String]) -> i32 {
+    let initial_session = if args.is_empty() {
+        None
+    } else {
+        match parse_tui_args(args) {
+            Ok(target) => match build_session_from_target(target) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    eprintln!("[ERROR] {}", err);
+                    return 1;
+                }
+            },
+            Err(msg) => {
+                eprintln!("{}\n{}", msg, usage());
+                return 1;
+            }
+        }
+    };
+
+    if let Err(err) = run_gui(initial_session) {
+        eprintln!("GUI error: {}", err);
         return 1;
     }
     0
@@ -395,6 +409,7 @@ fn run(args: &[String]) -> i32 {
                 1
             }
         },
+        "gui" | "--gui" => run_gui_cmd(&args[1..]),
         other => {
             eprintln!("unknown command '{}'\n{}", other, usage());
             1

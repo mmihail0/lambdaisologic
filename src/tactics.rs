@@ -13,8 +13,15 @@ use crate::syntax::{
 };
 use crate::typecheck::{
     check, check_is_type, check_program_with_holes, check_with_holes, infer, infer_with_holes,
-    Context, Goal, HoleCollector,
+    Context, Goal, HoleCollector, HypothesisEntry,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TheoremSummary {
+    pub name: String,
+    pub ty_surface: SurfaceExpr,
+    pub has_holes: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TacticError(pub String);
@@ -166,6 +173,115 @@ impl ProofSession {
 
     pub fn is_complete(&self) -> bool {
         self.state.goals.is_empty()
+    }
+
+    pub fn open_goals(&self) -> &[Goal] {
+        &self.state.goals
+    }
+
+    pub fn active_goal_index(&self) -> usize {
+        self.state.active_goal_idx
+    }
+
+    pub fn history(&self) -> &[TacticStepRecord] {
+        &self.state.history
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn verification_status(&self) -> Result<(), String> {
+        self.verify_completed().map(|_| ())
+    }
+
+    pub fn list_theorems_in_file(path: &Path) -> Result<Vec<TheoremSummary>, String> {
+        let source = fs::read_to_string(path)
+            .map_err(|e| format!("error reading '{}': {}", path.display(), e))?;
+        let decls = parse_program(&source).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for decl in decls {
+            if let SurfaceDecl::Def { name, ty, body, .. } = decl {
+                out.push(TheoremSummary {
+                    name,
+                    ty_surface: ty,
+                    has_holes: surface_has_holes(&body),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn active_hypotheses_with_actions(&self) -> Vec<(HypothesisEntry, Vec<String>)> {
+        let Some(goal) = self.active_goal() else {
+            return Vec::new();
+        };
+        let goal_val = eval(&goal.ctx.env, &goal.expected_ty);
+        let mut out = Vec::with_capacity(goal.hypotheses.len());
+        for (offset, hyp) in goal.hypotheses.iter().enumerate() {
+            let idx = goal.base_depth + offset;
+            let mut actions = Vec::new();
+            if idx < goal.ctx.depth {
+                let ty_val = &goal.ctx.types[idx];
+                if conv(goal.ctx.depth, ty_val, &goal_val) {
+                    actions.push("assumption".to_string());
+                }
+                match ty_val.as_ref() {
+                    Value::Nat => {
+                        if goal.ctx.entries[idx].val_core.is_none() {
+                            actions.push(format!("induction {} as k ih", hyp.name));
+                        }
+                    }
+                    Value::Either(_, _) | Value::Sigma { .. } => {
+                        actions.push(format!("destruct {} as a b", hyp.name));
+                    }
+                    Value::Void => {
+                        actions.push(format!("destruct {}", hyp.name));
+                    }
+                    Value::Eq { .. } => {
+                        actions.push(format!("rewrite {}", hyp.name));
+                        actions.push(format!("rewrite <- {}", hyp.name));
+                    }
+                    Value::Pi { .. } => {
+                        actions.push(format!("apply {}", hyp.name));
+                    }
+                    _ => {}
+                }
+            }
+            out.push((hyp.clone(), actions));
+        }
+        out
+    }
+
+    pub fn suggested_goal_tactics(&self) -> Vec<(&'static str, &'static str)> {
+        let Some(goal) = self.active_goal() else {
+            return Vec::new();
+        };
+        let goal_val = eval(&goal.ctx.env, &goal.expected_ty);
+        let mut out = Vec::new();
+        match goal_val.as_ref() {
+            Value::Pi { .. } => {
+                out.push(("intro", "intro"));
+                out.push(("intros", "intros"));
+            }
+            Value::Sigma { .. } => {
+                out.push(("split", "split"));
+            }
+            Value::Either(_, _) => {
+                out.push(("left", "left"));
+                out.push(("right", "right"));
+            }
+            Value::Eq { .. } => {
+                out.push(("refl", "refl"));
+            }
+            _ => {}
+        }
+        out.push(("assumption", "assumption"));
+        out
     }
 
     pub fn active_goal(&self) -> Option<&Goal> {
@@ -1104,6 +1220,17 @@ impl ProofSession {
             goal.target_surface
         )))
     }
+}
+
+pub fn format_expr_display(expr: &SurfaceExpr, unicode: bool) -> String {
+    let raw = expr.to_string();
+    if !unicode {
+        return raw;
+    }
+    raw.replace(" -> ", " → ")
+        .replace(" == ", " ≡ ")
+        .replace(" * ", " × ")
+        .replace('\\', "λ")
 }
 
 const PROVISIONAL_HOLE_BASE: usize = 1_000_000;
