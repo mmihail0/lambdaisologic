@@ -510,7 +510,7 @@ fn draw_tactic_history_pane(frame: &mut Frame, app: &TuiApp, area: ratatui::layo
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Tactic Script & History "),
+                .title(" tactic script & history "),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(pane, area);
@@ -520,13 +520,13 @@ fn draw_goal_pane(frame: &mut Frame, app: &TuiApp, area: ratatui::layout::Rect) 
     let total = app.session.state.goals.len();
     let title = if let Some(g) = app.session.active_goal() {
         format!(
-            " Hypotheses & Goal [{}/{}: ?{}] ",
+            " hypotheses & goal [{}/{}: ?{}] ",
             app.session.state.active_goal_idx + 1,
             total,
             g.name
         )
     } else {
-        " Hypotheses & Goal [0 remaining — QED] ".to_string()
+        " hypotheses & goal [0 remaining — qed] ".to_string()
     };
 
     let mut lines = Vec::new();
@@ -611,7 +611,7 @@ fn draw_proof_term_pane(frame: &mut Frame, app: &TuiApp, area: ratatui::layout::
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Live Synthesized Proof Term "),
+                .title(" live synthesized proof term "),
         )
         .wrap(Wrap { trim: false })
         .scroll((app.term_scroll, 0));
@@ -637,7 +637,7 @@ fn draw_prompt_and_status(
     let prompt = Paragraph::new(prompt_line).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(" Command Prompt "),
+            .title(" command prompt "),
     );
     frame.render_widget(prompt, prompt_area);
 
@@ -761,9 +761,9 @@ mod tests {
         terminal.draw(|f| draw_ui(f, &app)).unwrap();
         let buf = terminal.backend().buffer();
         let rendered: String = buf.content().iter().map(|c| c.symbol()).collect();
-        assert!(rendered.contains("Tactic Script & History"));
-        assert!(rendered.contains("Hypotheses & Goal"));
-        assert!(rendered.contains("Live Synthesized Proof Term"));
+        assert!(rendered.contains("tactic script & history"));
+        assert!(rendered.contains("hypotheses & goal"));
+        assert!(rendered.contains("live synthesized proof term"));
         assert!(rendered.contains("intros A x"));
 
         for ch in "assumption".chars() {
