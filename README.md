@@ -1,7 +1,7 @@
 The theory behind lambda calculus (and what prompted me to make this) is fully covered in this paper: <br>
 https://www.mathstat.dal.ca/~selinger/papers/lambdanotes.pdf <br>
-Everything else related to this repo is covered below.
-# `curry-howard`
+Everything else related to this repo is covered below. lambdaisologic is the repo's name and curry-howard is what the project itself goes by.
+# `lambdaisologic`
 
 **An interactive, dependently typed proof assistant and theorem prover in Rust** — built from first principles around the λΠ-calculus, Normalization by Evaluation (NbE), typed holes, backward tactics, a Terminal UI (`ratatui`), and a native desktop GUI (`egui`).
 
